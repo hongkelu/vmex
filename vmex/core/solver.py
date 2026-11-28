@@ -845,6 +845,11 @@ def _polar_rotated_state(rt: SolverRuntime, state: SpectralState) -> SpectralSta
     )
 
 
+#: How :func:`hot_restart_state` spreads the boundary's m = 0 change into the volume: "shift" moves every surface
+#: and the axis by it; "linear" ramps it in ``s`` from a fixed axis (the ``profil3d.f`` interior-guess profile).
+HOT_RESTART_M0 = "shift"
+
+
 def hot_restart_state(rt: SolverRuntime, state: SpectralState) -> SpectralState:
     """Adapt a previous solve's state to this runtime's boundary (hot restart).
 
@@ -853,9 +858,10 @@ def hot_restart_state(rt: SolverRuntime, state: SpectralState) -> SpectralState:
     only the edge row injects a discontinuous shear between the last two
     surfaces (measured: initial ``fsqr ~ 0.5`` on cth, i.e. *worse* than the
     fresh interior guess).  Instead the boundary delta is spread smoothly
-    into the volume with the ``profil3d.f`` interior-guess radial profile —
-    ``sqrts**m`` for ``m > 0``, linear in ``s`` for ``m = 0`` (the axis is
-    held fixed) — which lands the edge row exactly on the new boundary
+    into the volume — ``sqrts**m`` for ``m > 0`` (the ``profil3d.f``
+    interior-guess profile) and, for ``m = 0``, the same change on every
+    surface, the axis included (``HOT_RESTART_M0``) — which lands the edge
+    row exactly on the new boundary
     (``facj(ns) = 1``) and keeps the interior near equilibrium (measured:
     initial ``fsqr ~ 4e-6`` for a 1% ``RBC(0,1)`` perturbation on cth).
     Lambda is carried over unchanged, except for the ``lasym`` polar rotation
@@ -881,8 +887,13 @@ def hot_restart_state(rt: SolverRuntime, state: SpectralState) -> SpectralState:
     m = np.asarray(rt.modes.m, dtype=int)
     rho = jnp.sqrt(jnp.maximum(s, 0.0)).at[-1].set(jnp.asarray(1.0, dtype=dtype))
     m_j = jnp.asarray(m)[None, :]
-    facj = jnp.where(m_j > 0, rho[:, None] ** m_j,
-                     s[:, None] * jnp.ones((1, m.size), dtype=dtype))
+    # m = 0: the boundary's change moves every surface, the axis too (HOT_RESTART_M0 = "shift"). A change of
+    # the m = 0 coefficients is a displacement of the cross-section; ramped linearly in s with the axis held, a
+    # major-radius change near the minor radius leaves the axis at the new edge and the initial Jacobian changes
+    # sign (tok8-shL: RBC(0,0) +0.24 m against a minor radius of 0.25 m, every seed of the warm start rejected).
+    m0 = (jnp.ones((s.size, 1), dtype=dtype) if HOT_RESTART_M0 == "shift" else s[:, None]) * jnp.ones(
+        (1, m.size), dtype=dtype)
+    facj = jnp.where(m_j > 0, rho[:, None] ** m_j, m0)
 
     def shift(old, new_boundary):
         old = jnp.asarray(old, dtype=dtype)
@@ -2096,7 +2107,9 @@ class SolveResult:
     ``(fsqr, fsqz, fsql, fsqr1, fsqz1, fsql1)``.  ``wmhd`` is the printed
     ``WMHD = (wb + wp/(gamma-1)) * (2 pi)^2``.  ``vacuum`` is ``None`` for
     fixed-boundary solves.  The five polish fields are ``None`` on the
-    unchanged default path.
+    unchanged default path.  ``three_terms`` is the
+    :class:`~vmex.core.freeboundary_three_terms.ThreeTermsResult` of a free
+    boundary solved from the three interface conditions, else ``None``.
     """
 
     converged: bool; iterations: int; ier_flag: int
@@ -2114,6 +2127,7 @@ class SolveResult:
     strong_force: Any = None
     polish_report: Any = None
     position_control: Any = None
+    three_terms: Any = None
 
 
 def _result_from_carry(carry: _LoopCarry, rt: SolverRuntime) -> SolveResult:

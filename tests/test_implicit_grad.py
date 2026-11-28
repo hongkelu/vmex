@@ -504,8 +504,16 @@ def test_block_adjoint_acceptance_stops_at_the_roundoff_of_the_residual():
     assert float(loose) == pytest.approx(
         im._ADJOINT_RESIDUAL_SLACK * 1.0e-2 * float(im._tree_norm(b)))
 
-    def wrong(mu):  # a pullback of a different system than the factored one
+    def near(mu):  # the factored system 1 % off the true one: refinement converges onto the true one's multiplier
         return 1.01 * pullback(mu)
+
+    mu_near, near_residual, near_tolerance = im._block_adjoint(system, near, b, cfg, 1.0e-11)
+    assert float(near_residual) <= float(near_tolerance)
+    assert float(im._tree_norm(jax.tree.map(jnp.subtract, mu_near, jax.tree.map(lambda m: m / 1.01, mu_true)))) \
+        < 1.0e-5 * float(im._tree_norm(mu_true))  # at the round-off of this ill-conditioned (cancelling) system
+
+    def wrong(mu):  # a pullback of a different system than the factored one: refinement cannot converge
+        return 2.0 * pullback(mu)
 
     _, bad_residual, bad_tolerance = im._block_adjoint(system, wrong, b, cfg, 1.0e-11)
     assert float(bad_residual) > float(bad_tolerance)

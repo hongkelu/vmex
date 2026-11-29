@@ -1,0 +1,747 @@
+"""Single-stage optimization at the three-term free boundary (:class:`ThreeTermsFreeBoundaryProblem`).
+
+The problem gives a loss and constraint rows of coils and plasma parameters, with their design gradients.  A trial is
+the boundary fit of its design, polished to its root.  It is a solution when every interface residual is within
+``boundary_max_residual``.  How a trial is fitted, polished and differentiated, and how far SLSQP may step, are the
+settings of :class:`ThreeTermsMethod`; its defaults are the method validated on QA, QH, QI, X-point and tokamak-start
+cases at 8 x 8 to 12 x 12 modes.
+
+Terms:
+
+- Label rows: rows that hold the boundary's poloidal labelling along the fit's nearly flat tangential directions
+  (the tangential hold: ``labelling="flat_arc"``, the default, at its weight 3e-2 and normal-share cutoff 0.1; see
+  :data:`~vmex.core.freeboundary_three_terms.LABEL_WEIGHTS`).  ``label_weight=0`` has none; ``labelling="hard"``
+  has none either and fits normal displacements only (:mod:`vmex.core.freeboundary_hard_label`).
+- Follow: the label rows are set again at every accepted point (and by the Gauss-Newton polish at every one of its
+  rounds), where they vanish.  A trial's fit starts under the accepted point's rows.
+- Anchor: the last linearized point, normally the last accepted one.  Its Jacobian starts the next trials' fits, and
+  its first-order response predicts their boundary.
+- Polish: before its values are used, every trial's warm fit is converged to its root (``polish``): the trial is
+  then a function of the design alone, its Jacobian is the one at the fit, as the gradient needs, and a trial at the
+  accepted design returns the accepted fit.
+
+One optimization step:
+
+1. Trial (``_solve``).  Reject it unsolved outside the trust box.  Predict the boundary to first order from the
+   anchor, seed the equilibria from the anchor's certified state, fit under the accepted point's label rows with the
+   anchor's Jacobian, and polish (``_fit_jacobian``).  Reject a trial whose constraint rows land beyond their linear
+   model (:mod:`vmex.core.freeboundary_three_terms_steps`).
+2. Gradient (``_linearize``).  Differentiate every row at the polished fit by the implicit function theorem
+   (``gradient``) and make the point the anchor.
+3. Accept (``accept_x``).  Update the trust region, set the label rows again at the accepted fit (or move the hard
+   labelling's reference there), and clear the anchor.  No value of the point changes.
+
+Without an anchor a fit starts from ``boundary_start``, or from the deck's boundary.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+import re
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+from .errors import TrialRejected, VmecError
+from . import freeboundary_hard_label as _hard
+from .freeboundary_three_terms import BoundaryResidual, ThreeTermsConfig, ThreeTermsModel
+from .freeboundary_three_terms_gradient import exact_linearize
+from .freeboundary_three_terms_polish import cold_fit_in_rounds, hybrid_polish
+from .freeboundary_three_terms_steps import TrustRegion
+from .problem import FunctionProblem
+
+#: The Gauss-Newton polish (``polish="gauss_newton"``): rounds of a fresh Jacobian at the fit and the fit continued
+#: from it, until a round takes no step.  It converges the fit to its root to the relative tolerance ``polish_tol``: a
+#: round is converged when its Gauss-Newton step predicts a gain below it, and a step is taken only if it gains at least
+#: that much.  A trial fit stops earlier (at 1 - LM_SLOW_COST, in a shallow valley along the fit's weak directions),
+#: and a loose polish stops at a point that depends on the algorithm: on a QA state at 8 x 8 modes a polish to 1e-3
+#: ended 0.3 % (without Broyden updates) and 4 % (with them) from the root in the objective, a polish to 1e-6 within
+#: 2e-4 of a polish to 1e-9.  With ``flat_arc`` label rows each round first sets them at its start (follow).
+#: GRADIENT_POLISH_ROUNDS only guards against a polish that never ends.
+GRADIENT_POLISH_ROUNDS = 100
+
+
+@dataclass(frozen=True)
+class ThreeTermsMethod:
+    """How :class:`ThreeTermsFreeBoundaryProblem` fits, polishes and differentiates its trials, and steps.
+
+    The defaults are the validated method (the coordinated 8 x 8 runs from a tokamak start; QA, QH, QI-W7X, X-point
+    and pwO at 8 x 8 and 12 x 12 modes).  :meth:`gauss_newton` is the earlier, simpler method: a Gauss-Newton polish
+    and gradient and no step control.
+
+    Gradient and starts
+        ``gradient``: ``"exact"`` (:mod:`vmex.core.freeboundary_three_terms_gradient`: the implicit-function gradient
+        of the converged fit with its curvature on the weak subspace; 0.03-0.2 % against converged trials where
+        Gauss-Newton is off by 3.6-14.6 %) or ``"gauss_newton"``.  ``curvature_tau``, ``curvature_kmax``,
+        ``curvature_eps``: the weak subspace (scaled singular values below ``tau`` of the largest, at most ``kmax``)
+        and the probes' ESS-relative step.  ``curvature_every``: the curvature is measured at every such gradient
+        point and reused in between.  ``predicted_probes``: probe states are first-order predictions, no
+        equilibrium solves.  ``exact_starts``: trials start at the exact first-order prediction, the mixed term
+        included (1-5 polish rounds a trial against 21-31 from Gauss-Newton starts).  ``noise_from_fit``: the
+        valley noise from the fit's measured distance to its root rather than the nominal gate
+        (:mod:`vmex.core.freeboundary_three_terms_gradient`).
+    Polish
+        ``polish``: ``"hybrid"`` (:mod:`vmex.core.freeboundary_three_terms_polish`: preconditioned LSQR rounds on
+        exact Jacobian products, then one exact Jacobian and finishing fits) or ``"gauss_newton"`` (fresh-Jacobian
+        rounds to ``polish_tol``).  The hybrid polish ends when the boundary error ``(B.n, p, K)`` changed by less
+        than the gate in ``gate_rounds`` rounds: ``seed_gate`` for the seed (or restart) point, ``trial_gate`` for
+        the trials (a trial then stays at its prediction unless a real correction is needed; the gate also scales
+        the valley noise).  ``hybrid_*``: its rounds, Krylov basis, preconditioner refreshes and finishing fits.
+    Fits
+        ``cold_fit``: the fit without a Jacobian (the seed's) as rounds of Levenberg-Marquardt steps on one fresh
+        Jacobian each (``"lm_rounds"``, 2-4 times fewer Jacobians) or SciPy's trust region (``"trust_region"``).
+        ``refine_reuse``: the certification of a trial's equilibrium reuses the last factorization of the same
+        boundary while its state moved by less than this, relative (sets
+        :data:`vmex.core.implicit.REFINEMENT_BANDS_REUSE_TOL`, process-wide; ``None`` refactors every step).
+        ``trial_cost_limit``: a trial's fit on the anchor's Jacobian that ends above this multiple of the anchor's
+        cost is not near the anchor and continues on a fresh Jacobian.  ``trial_near_seed``: a trial's equilibria
+        are seeded from the anchor's certified state; the model's own seed is its latest linearization's and the
+        solver's its latest converged solve's, both possibly a rejected trial's far away (a sub-step of 0.1 % of a
+        step failed "INITIAL JACOBIAN CHANGED SIGN" from a state 0.36 m off).
+    Step control (:mod:`vmex.core.freeboundary_three_terms_steps`)
+        ``trust_region``: the box on the scaled design step, between ``trust_min`` and ``trust_max``.
+        ``shaping = (violation, box)``: the shaping phase's box while the constraint violation is at least
+        ``violation`` (default ``(0.1, 3.0)``; ``None``: no shaping phase).  ``merit``, ``merit_relative``: the constraint-model test.
+    ``verbose``
+        Log each trial's polish, gradient and step control (``print``).
+    """
+
+    gradient: str = "exact"
+    polish: str = "hybrid"
+    cold_fit: str = "lm_rounds"
+    polish_tol: float = 1e-6
+    seed_gate: float = 1e-3
+    trial_gate: float = 1e-2
+    gate_rounds: int = 2
+    curvature_tau: float = 0.3
+    curvature_kmax: int = 128
+    curvature_eps: float = 1e-4
+    curvature_every: int = 5
+    predicted_probes: bool = True
+    exact_starts: bool = True
+    noise_from_fit: bool = True
+    hybrid_rounds: int = 150
+    hybrid_krylov_iterations: int = 30
+    hybrid_krylov_min: int = 10
+    hybrid_krylov_stop: float = 1e-2
+    hybrid_svd_cut: float = 1e-8
+    hybrid_refresh: float = 0.5
+    hybrid_max_refresh: int = 4
+    hybrid_finish_rounds: int = 2
+    hybrid_finish_nfev: int = 40
+    trial_cost_limit: float = 4.0
+    trial_near_seed: bool = True
+    refine_reuse: float | None = 1e-2
+    trust_region: bool = True
+    trust_min: float = 1e-2
+    trust_max: float = 0.25
+    shaping: tuple[float, float] | None = (0.1, 3.0)
+    merit: float = 0.1
+    merit_relative: bool = True
+    verbose: bool = False
+
+    def __post_init__(self) -> None:
+        if self.gradient not in ("exact", "gauss_newton"):
+            raise ValueError(f"gradient must be 'exact' or 'gauss_newton', got {self.gradient!r}")
+        if self.polish not in ("hybrid", "gauss_newton"):
+            raise ValueError(f"polish must be 'hybrid' or 'gauss_newton', got {self.polish!r}")
+        if self.cold_fit not in ("lm_rounds", "trust_region"):
+            raise ValueError(f"cold_fit must be 'lm_rounds' or 'trust_region', got {self.cold_fit!r}")
+        if not 0.0 < self.trust_min <= self.trust_max:
+            raise ValueError("0 < trust_min <= trust_max required")
+        if self.shaping is not None and not (len(self.shaping) == 2 and min(self.shaping) > 0.0):
+            raise ValueError("shaping must be None or (violation, box), both positive")
+
+    @classmethod
+    def gauss_newton(cls, **changes) -> "ThreeTermsMethod":
+        """The earlier method: Gauss-Newton polish and gradient, SciPy's cold fit, no step control, no reuse of the
+        certification's factorizations."""
+        return replace(cls(gradient="gauss_newton", polish="gauss_newton", cold_fit="trust_region",
+                           trial_near_seed=False, refine_reuse=None, trust_region=False, merit=0.0), **changes)
+
+
+def _nonlinear_constraint(values, jacobian, lower, upper, scales):
+    """A SciPy ``NonlinearConstraint`` of ``lower <= values(x) <= upper``, rows divided by ``scales``."""
+    from scipy.optimize import NonlinearConstraint
+
+    lo, hi, scale = np.broadcast_arrays(np.asarray(lower, dtype=float), np.asarray(upper, dtype=float),
+                                        np.asarray(scales, dtype=float))
+    if np.any(np.isnan(lo) | np.isnan(hi) | (lo > hi)) or np.any(~np.isfinite(scale) | (scale <= 0)):
+        raise ValueError("ordered bounds and finite positive constraint scales required")
+    return NonlinearConstraint(lambda x: np.asarray(values(x)) / scale, lo / scale, hi / scale,
+                               jac=lambda x: np.asarray(jacobian(x)) / scale[..., None])
+
+
+class ThreeTermsFreeBoundaryProblem(FunctionProblem):
+    """A scalar loss and constraint rows of a design ``x`` at its three-term free boundary, for SLSQP.
+
+    Build with :meth:`from_loss` and pass it to :func:`vmex.core.optimize.minimize` (SLSQP).
+
+    A design ``x`` sets:
+
+    - the external field, through ``field_from_parameters(x)``.  It can be coils, currents or any differentiable
+      field.  Coil charts live with the caller, for example in ESSOS.
+    - optionally plasma parameters such as PHIEDGE or the current profile, through
+      ``plasma_from_parameters(params, x)``, an :class:`~vmex.core.implicit.ImplicitParams` map.
+
+    The rows, in order:
+
+    - row 0, ``loss(state, runtime, x)``;
+    - the ``quantities(state, runtime)``;
+    - the ``parameter_quantities(state, runtime, x)``;
+    - the ``boundary_quantities(rbc, zbs, x)``.  These are functions of the trial's fitted boundary itself, given as
+      INDATA arrays (the model's boundary coordinates), such as a coil-plasma clearance.
+
+    Every trial is the K = 0 boundary of the field and plasma parameters of ``x`` (:class:`ThreeTermsModel`).  Its fit
+    is warm-started from the first-order prediction of the latest linearized solution.  A trial without a solution
+    raises :class:`~vmex.core.errors.TrialRejected`.
+
+    A row ``h`` (loss or quantity) has the design gradient of the implicit function theorem of the boundary least
+    squares,
+
+        dh/dx = dh/dx|_b - mu^T F_x,   H mu = dh/db,   F = J_b^T r.
+
+    Here ``r`` are the interface rows and ``J_b`` is their Jacobian in the model's coordinates ``b``: the boundary,
+    and with ``bootstrap`` the bootstrap current.  ``F_x`` goes through the plasma parameters and the field.  Every
+    row's ``dh/db`` and plasma term come from one reverse pass through the equilibrium.  With ``gradient="exact"``
+    (the default) ``H`` and ``F_x`` include the rows' curvature times the fit's residual on the fit's weak subspace
+    (:mod:`~vmex.core.freeboundary_three_terms_gradient`); the Gauss-Newton form ``H = J_b^T J_b`` leaves it out.
+    Nothing recompiles when ``x`` changes.  ``method`` (:class:`ThreeTermsMethod`) holds the settings.
+
+    ``model`` is the :class:`ThreeTermsModel`.  :meth:`boundary_residual` and ``stats`` report progress.  The keys of
+    ``stats``:
+
+    - ``trials``: designs tried.  ``failed``: those without a solution.  ``rejection_reasons``: their
+      reasons without the numbers, each with its count.
+    - ``boundary_evaluations``: equilibrium evaluations of the boundary fits.
+    - ``linearizations``: Jacobians taken, for the gradients (their polish rounds included) and inside the fits.
+    - ``fit_ftol``, ``fit_stalled``, ``fit_radius``, ``fit_max_nfev``: how the solved trials' fits ended (the
+      ``reason`` of the model's fit).  ``fit_as_saved``: a restart's saved boundary taken as it is.
+    - ``label_directions``: directions the label rows hold since they were last set at an accepted point.
+      ``label_sets``: times they were set at an accepted point, the seed included (the polish also sets them at the
+      start of every round).
+    - ``polish_rounds``: polish rounds that moved the fit.  ``polish_capped``: Gauss-Newton polishes still moving
+      after ``GRADIENT_POLISH_ROUNDS``.  ``polish_gain``: the last moving Gauss-Newton round's relative cost
+      reduction.  ``polish_finish_rounds``, ``polish_preconditioner_refreshes``: the hybrid polish's.
+    - ``curvature_evaluations``, ``curvature_directions``: the exact gradient's probes and weak directions.
+    """
+
+    @classmethod
+    def from_loss(cls, inp, loss, x0, *, field_from_parameters, plasma_from_parameters=None, scales=None, names=None,
+                  quantities=(), parameter_quantities=(), boundary_quantities=(), config=None, method=None,
+                  boundary_ftol=1e-3, boundary_max_nfev=40, boundary_max_residual=None, boundary_start=None):
+        """Solve the seed design's free boundary (that of ``x0`` on the deck ``inp``).
+
+        ``config``
+            A :class:`~vmex.core.freeboundary_three_terms.ThreeTermsConfig`.  It sets the labelling, grid, quadrature
+            and bootstrap current of the model.  The problem ignores the config's ``ftol``, ``jacobian_ftol``,
+            ``max_nfev``, ``max_residual`` and ``start``.  Those are the solver's.
+        ``method``
+            A :class:`ThreeTermsMethod` (default: its defaults, the validated method).
+        ``boundary_ftol``, ``boundary_max_nfev``
+            A trial's boundary fit stops at a relative cost change of ``boundary_ftol`` or after ``boundary_max_nfev``
+            evaluations.  Each gradient first polishes its trial's fit with its own Jacobian.
+        ``boundary_max_residual``
+            Caps the trials.  When set, a fit that ends with any :class:`BoundaryResidual` term above it is no
+            solution: the trial tries its next start, or is rejected.
+        ``boundary_start``
+            A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  This is
+            the seed design's boundary as it is, re-fitted only if it misses ``boundary_max_residual``.  It is also
+            the start of the fits before the first gradient.  A WOUT's equilibrium also seeds the seed design's solve,
+            because the interior state is not unique to the force tolerance.
+
+        A restart keeps its first run's deck ``inp`` and resumes at its final WOUT.  The deck holds the anchored
+        labelling's reference and the quadrature plan's boundary.
+
+        With the labelling ``"flat_arc"`` the label rows are set at the seed's fit and the fit follows the design.
+        The label rows are set again at every accepted fit (:meth:`accept_x`), where they vanish, so the labelling
+        does not accumulate and accepting a trial changes none of its values.  A trial is its fit under the label
+        rows.  With ``"hard"`` the unknowns are normal displacements of the seed's own fit (or of
+        ``boundary_start``'s boundary), the reference moved to the fit at every accepted point.
+        """
+        functions = (loss, field_from_parameters, *quantities, *parameter_quantities, *boundary_quantities)
+        if not all(callable(f) for f in functions) or not (plasma_from_parameters is None
+                                                           or callable(plasma_from_parameters)):
+            raise TypeError("loss, parameter maps and quantities must be callable")
+        if not jax.config.x64_enabled:
+            raise ValueError("free-boundary optimization requires JAX_ENABLE_X64=1")
+        model = ThreeTermsModel(inp, **(ThreeTermsConfig() if config is None else config).model_options())
+        return cls(model, loss, x0, field_from_parameters=field_from_parameters,
+                   plasma_from_parameters=plasma_from_parameters, scales=scales, names=names,
+                   quantities=tuple(quantities), parameter_quantities=tuple(parameter_quantities),
+                   boundary_quantities=tuple(boundary_quantities), method=method, boundary_ftol=boundary_ftol,
+                   boundary_max_nfev=boundary_max_nfev, boundary_max_residual=boundary_max_residual,
+                   boundary_start=boundary_start)
+
+    def __init__(self, model, loss, x0, *, field_from_parameters, plasma_from_parameters, scales, names, quantities,
+                 parameter_quantities, boundary_quantities=(), method=None, boundary_ftol, boundary_max_nfev,
+                 boundary_max_residual=None, boundary_start=None):
+        im = model._im
+        self.model = model
+        self.method = ThreeTermsMethod() if method is None else method
+        im.REFINEMENT_BANDS_REUSE_TOL = self.method.refine_reuse
+        self._gate = self.method.seed_gate  # the hybrid polish's boundary-error gate: the seed's, then the trials'
+        self._trust = TrustRegion(self.method) if self.method.trust_region else None
+        self._linear = None  # the last linearization: x, values, scaled gradients, valley noise
+        self._curvature_memo, self._curvature_count = None, 0
+        self._last_exact_jacobian = None  # the hybrid polish's preconditioner
+        self._rows_pullback = self._hybrid_pullback = None
+        self.field = lambda x: model.labelled(field_from_parameters(x))
+        self.boundary_ftol, self.boundary_max_nfev = float(boundary_ftol), int(boundary_max_nfev)
+        self.boundary_max_residual = None if boundary_max_residual is None else float(boundary_max_residual)
+        x0 = np.asarray(x0, dtype=float)
+        params_at = (lambda params, x: params) if plasma_from_parameters is None else plasma_from_parameters
+        self._params_at = jax.jit(lambda x: params_at(model.params0, x))
+        self._params_at_raw = params_at
+
+        def part(f, with_x):
+            def value(state, params, x):
+                runtime = im.runtime_from_params(params, model.cfg)
+                return jnp.ravel(jnp.asarray(f(state, runtime, x) if with_x else f(state, runtime)))
+            return value
+
+        def on_boundary(f):
+            return lambda state, params, x: jnp.ravel(jnp.asarray(f(params.rbc, params.zbs, x)))
+
+        parts = (part(loss, True), *(part(f, False) for f in quantities),
+                 *(part(f, True) for f in parameter_quantities), *(on_boundary(f) for f in boundary_quantities))
+
+        def rows(state, params, x):
+            return jnp.concatenate([f(state, params, x) for f in parts])
+
+        self._rows = jax.jit(rows)
+        # The coordinates of x that move plasma parameters: their columns of the interface rows enter the gradient.
+        # Structural dependence (a NaN tangent reaches every output that depends on the coordinate, even where its
+        # derivative is zero, as x^2 at 0), not a numerical Jacobian at x0.
+        base = model.params0
+        probes = jnp.where(jnp.eye(x0.size, dtype=bool), jnp.nan, 0.0)
+        tangent = jax.vmap(lambda e: jax.jvp(lambda x: params_at(base, x), (jnp.asarray(x0),), (e,))[1])(probes)
+        moved = sum(np.any(np.asarray(a).reshape(x0.size, -1) != 0, axis=1) for a in jax.tree.leaves(tangent)
+                    if jnp.issubdtype(a.dtype, jnp.inexact))
+        self._plasma = np.flatnonzero(moved)
+        eye = jnp.eye(x0.size)[self._plasma]
+        # The derivatives are those of the forward map, params_at(params0, x), at every x.
+        self._plasma_directions = jax.jit(lambda params, x: jax.vmap(lambda e: jax.jvp(
+            lambda z: params_at(base, z), (x,), (e,))[1])(eye))
+        def pullback(state, mask, params, x, bands):
+            """Every row's ``ImplicitParams`` gradient, each through its own function's reverse pass only."""
+            sizes = [jax.eval_shape(f, state, params, x).size for f in parts]
+            return model.pullback(parts, state, mask, params, tuple(jnp.eye(k) for k in sizes), x, bands=bands)
+
+        self._pullback = jax.jit(pullback)
+
+        self._build_coordinates()
+        self._direct = jax.jit(jax.jacrev(rows, argnums=2))
+        self._field_vjp = jax.jit(lambda state, params, x, lam, labels: jax.vjp(
+            lambda z: model.rows(state, params, model.labelled(field_from_parameters(z), labels)), x)[1](lam)[0])
+        self._field_jvp = jax.jit(lambda state, params, x, dx, labels: jax.jvp(
+            lambda z: model.rows(state, params, model.labelled(field_from_parameters(z), labels)), (x,), (dx,))[1])
+        self._cache, self._rejections, self._anchor = {}, {}, {}
+        self._start, self._start_state = None, None
+        if boundary_start is not None:
+            from .input import VmecInput
+
+            deck = boundary_start
+            if not isinstance(boundary_start, VmecInput):  # a WOUT: its state seeds the first solve too
+                from .restart import state_from_wout
+                from .wout import read_wout
+
+                wout = read_wout(boundary_start) if isinstance(boundary_start, (str, Path)) else boundary_start
+                deck, self._start_state = VmecInput.from_wout(wout), state_from_wout(wout, inp=model.fixed)
+            fixed = model.fixed
+            if (int(deck.mpol), int(deck.ntor)) != (int(fixed.mpol), int(fixed.ntor)):  # saved at another resolution
+                deck = deck.change_resolution(mpol=int(fixed.mpol), ntor=int(fixed.ntor))
+            self._start = model.coordinates(deck)
+        self._start_key = x0.tobytes()
+        if model.hard_labelling and self._start is not None:
+            # the reference at the start's own boundary: the saved fit is d = 0, exactly representable
+            self._start = _hard.gauge_at_start(model, self._start)
+            self._build_coordinates()
+        # Every key the class writes (the class docstring describes them).
+        self.stats = dict(trials=0, failed=0, rejection_reasons={}, boundary_evaluations=0, linearizations=0,
+                          fit_ftol=0, fit_stalled=0, fit_radius=0, fit_max_nfev=0, fit_as_saved=0,
+                          label_directions=0, label_sets=0,
+                          polish_rounds=0, polish_capped=0, polish_gain=0.0)
+        self.accepted = None  # no accepted point during the seed solve
+        if self._solve(x0) is None:
+            raise VmecError(f"the seed design has no three-term free boundary: {self._rejections[x0.tobytes()]}")
+        self._gate = self.method.trial_gate
+        if model.labelling == "flat_arc":  # the seed fit's rows, as at an accepted step (its polish set the same)
+            self._set_label_rows(x0)
+        if model.hard_labelling and getattr(model, "_hard", None) is None:
+            # the seed was solved and polished without labels: its labelling is the boundary's own, frozen here
+            _hard.gauge_at_fit(self, x0)
+        self.accepted, self.accepted_step = _AcceptedPoint(x0.copy()), 0
+        super().__init__(x0, names=names, scales=scales, fun=self._value, value_and_grad=self._value_gradient,
+                         metadata={"holder": {"failed_trials": 0}})
+
+    def _count(self, name, amount=1):
+        self.stats[name] = self.stats.get(name, 0) + amount
+
+    def _log(self, message):
+        if self.method.verbose:
+            print(message, flush=True)
+
+    def _build_coordinates(self):
+        """Compile the map of ``ImplicitParams`` cotangents onto the model coordinates and the design (again after
+        the hard labelling changed the model's ``with_boundary``)."""
+        model, params_at = self.model, self._params_at_raw
+
+        @jax.jit
+        def coordinates(params, b, x, params_bar):
+            """``ImplicitParams`` cotangents onto the model coordinates ``b`` and onto ``x`` (plasma parameters)."""
+            _, b_vjp = jax.vjp(lambda z: model.with_boundary(params, z), b)
+            _, x_vjp = jax.vjp(lambda z: params_at(model.params0, z), x)
+            # a few rows at a time: a vmap over every row materializes each row's reverse-pass intermediates at once
+            # (23.8 GiB on pwO at 16 x 16); the result is the same
+            return jax.lax.map(lambda bar: (b_vjp(bar)[0], x_vjp(bar)[0]), params_bar, batch_size=4)
+
+        self._coordinates = coordinates
+
+    def _record_linearization(self, x, sol, gradients, noise):
+        """The linearization at ``x`` the step control reads: values, gradients in scaled coordinates, noise."""
+        scales = np.asarray(self.scales, dtype=float) if hasattr(self, "scales") else 1.0
+        self._linear = dict(x=np.asarray(x, dtype=float).copy(), values=np.asarray(sol["values"], dtype=float),
+                            jacobian=np.asarray(gradients, dtype=float) * scales, noise=noise)
+
+    def _set_label_rows(self, x):
+        """Set the model's label rows at ``x``'s fit (cached) and re-solve ``x`` from that fit under it."""
+        model, key, xj = self.model, np.asarray(x, dtype=float).tobytes(), jnp.asarray(x)
+        sol = self._cache[key]
+        # with the plasma columns: the gradient at x reuses this linearization, its label rows swapped
+        extra = self._plasma_directions(sol["params"], xj) if self._plasma.size else None
+        J = model.linearize(sol["x"], sol["aux"], self.field(xj), extra=extra)[0]  # reused by the gradient
+        self.stats["label_directions"] = model.set_label_rows(sol["x"], J)
+        self._count("label_sets")
+        # x's fit as it is (flat arc's rows vanish there), under the new rows
+        sol.pop("gradients", None)
+        sol.pop("J", None)
+        self._cache, self._rejections, self._anchor = {key: sol}, {}, {}
+
+    def _solve(self, x):
+        """The trial at ``x`` (cached): boundary fit, state and values, or ``None`` (the reason in
+        ``_rejections``)."""
+        key = np.asarray(x, dtype=float).tobytes()
+        if key in self._cache:
+            return self._cache[key]
+        x = np.asarray(x, dtype=float)
+        if self._trust is not None and self.accepted is not None:  # outside the trust box: rejected unsolved
+            reason = self._trust.outside(x, self.accepted.parameters, np.asarray(self.scales, dtype=float),
+                                         self._linear, self._log)
+            if reason is not None:
+                return self._reject(key, reason)
+        self.stats["trials"] += 1
+        params, field = self._params_at(jnp.asarray(x)), self.field(jnp.asarray(x))
+        if self.model.labelling == "flat_arc" and not self._anchor and self.accepted is not None:
+            # follow: the accepted point's Jacobian starts every trial's fit, whatever the caller asked first
+            at = self.accepted.parameters
+            self._linearize(at, self._cache[at.tobytes()])
+        anchor, starts, J = self._anchor, [self._start], None
+        if anchor:  # the anchor's first-order boundary prediction, then the anchor's own boundary
+            dx = x - anchor["x"]
+            dr = anchor["J_p"] @ dx[self._plasma] + np.asarray(self._field_jvp(
+                anchor["state"], anchor["params"], jnp.asarray(anchor["x"]), jnp.asarray(dx), self.model._labels))
+            pred = anchor["b"] - anchor["response"] @ dr
+            if anchor.get("mixed") is not None:  # the exact gradient's mixed term: it moves the start only
+                pred = pred - anchor["mixed"] @ dx
+            self._log(f"[trial] predicted boundary change {float(np.max(np.abs(pred - anchor['b']))):.3e}")
+            starts, J = [pred, anchor["b"]], anchor["J_b"]
+            if self.method.trial_near_seed:
+                self._seed_near(anchor["b"], anchor["state"])
+        fit, why = None, []  # why: each start's failure, for the rejection reason
+        if self._start is not None and key == self._start_key:  # a restart: the saved boundary as it is
+            # the model's own cold solve of this boundary must not answer for the saved state (a converged
+            # fixed-boundary state keeps the m=1 angle its path left it with, so the two differ at finite resolution)
+            for memo in (self.model._im._LAST_SOLVE, self.model._im._LAST_REFINED):
+                memo.pop(self.model.cfg, None)
+            evaluated = self.model.evaluate(self._start, params, field, seed=self._start_state)
+            if evaluated is None:
+                why.append("the saved boundary has no certified equilibrium")
+            else:
+                fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1)
+                if not self._fits(fit, field):
+                    self.stats["boundary_evaluations"] += 1
+                    fit = None
+                    why.append("the saved boundary is outside boundary_max_residual")
+        if fit is None:
+            for start in starts:
+                if anchor:  # the radius the anchor's last polish started with: a trial at the anchor's design
+                    self.model._radius = anchor["radius"]  # takes that round's steps again, and stays at its fit
+                try:
+                    if J is None and self.method.cold_fit == "lm_rounds":
+                        fit = cold_fit_in_rounds(self.model, params, field, x0=start, ftol=self.boundary_ftol,
+                                                 max_nfev=self.boundary_max_nfev, log=self._log)
+                    else:
+                        fit = self.model.solve_boundary(
+                            params, field, x0=start, jacobian=J, ftol=self.boundary_ftol,
+                            max_nfev=self.boundary_max_nfev,
+                            target_cost=self.method.trial_cost_limit * anchor["cost"] if anchor else None)
+                except (VmecError, RuntimeError) as error:  # no equilibrium on the way: try the next start
+                    why.append(str(error))
+                    continue
+                if not self._fits(fit, field):
+                    self.stats["boundary_evaluations"] += fit["nfev"]
+                    fit = None  # the fit stalled away from the free boundary: try the next start
+                    why.append("the fit stalled outside boundary_max_residual")
+                    continue
+                break
+        if fit is None:
+            return self._reject(key, "no three-term free boundary at this design point: " + "; ".join(why))
+        self.stats["boundary_evaluations"] += fit["nfev"]
+        self.stats["linearizations"] += fit.get("njev", 0)
+        self._count(f"fit_{fit.get('reason', 'as_saved')}")  # how the fit ended; the saved boundary has no reason
+        state, mask, params_b = fit["aux"]
+        sol = dict(fit, state=state, mask=mask, params=params_b)
+        try:  # the polished fit's values: rows with solves of their own (a vacuum iota, say) can fail here too
+            self._fit_jacobian(x, sol)
+        except (VmecError, RuntimeError, TrialRejected) as error:
+            return self._reject(key, str(error))
+        if not np.all(np.isfinite(sol["values"])):  # a row whose own solve did not converge reports NaN
+            return self._reject(key, "a row is not finite at this design point")
+        if self._trust is not None and self.accepted is not None:
+            reason = self._trust.model_violated(x, sol["values"], self.accepted.parameters,
+                                                np.asarray(self.scales, dtype=float), self._linear, self._log)
+            if reason is not None:
+                return self._reject(key, reason)
+        self._cache[key] = sol
+        return sol
+
+    def _seed_near(self, b, state):
+        """The next equilibrium solves seeded from ``state``, certified at boundary ``b`` (``trial_near_seed``): the
+        solver's hot restart from it, the model's first-order prediction only when it was made at ``b``."""
+        lin = self.model._linearization
+        if lin is not None and not np.array_equal(np.asarray(lin[0]), np.asarray(b)):
+            self.model._linearization = None
+        self.model._im._HOT_CACHE[self.model.cfg] = state
+
+    def _fits(self, fit, field):
+        """Every interface residual of ``fit`` within ``boundary_max_residual`` (when set)."""
+        if self.boundary_max_residual is None:
+            return True
+        state, _, params_b = fit["aux"]
+        residual = self.model.boundary_residual(state, params_b, field)
+        return max(residual.normal, residual.pressure, residual.sheet_current) <= self.boundary_max_residual
+
+    def _reject(self, key, reason):
+        self.stats["failed"] += 1
+        kind = re.sub(r"[-+]?\d[\d.]*(e[-+]?\d+)?", "#", reason)[:200]  # the reason without its numbers
+        self.stats["rejection_reasons"][kind] = self.stats["rejection_reasons"].get(kind, 0) + 1
+        self._cache[key], self._rejections[key] = None, reason
+        return None
+
+    def _record(self, x):
+        x = np.asarray(self._x(x), dtype=float)
+        sol = self._solve(x)
+        if sol is None:
+            self.metadata["holder"]["failed_trials"] += 1
+            raise TrialRejected(self._rejections[x.tobytes()])
+        return sol
+
+    def _fit_jacobian(self, x, sol):
+        """``sol``'s Jacobian (cached until its gradients are) once its fit is polished (``method.polish``).
+
+        The record's values become those of the polished state, so a value asked for after its gradient is that
+        state's."""
+        if "J" in sol:
+            return sol["J"]
+        if self.method.polish == "hybrid":
+            return hybrid_polish(self, x, sol)
+        return self._gauss_newton_polish(x, sol)
+
+    def _gauss_newton_polish(self, x, sol):
+        """The Gauss-Newton polish (:data:`GRADIENT_POLISH_ROUNDS`) and the Jacobian at its end."""
+        model, xj = self.model, jnp.asarray(x)
+        n_fit = model.x0.size  # boundary and bootstrap-current coordinates
+        follow, held = model.labelling == "flat_arc", model._labels  # held: the accepted point's rows
+        polish_tol = self.method.polish_tol
+        tol = min(polish_tol, self.boundary_ftol)  # a tighter boundary_ftol tightens the convergence test
+
+        def linearized():
+            field = self.field(xj)  # with the label rows as they are now
+            extra = self._plasma_directions(sol["params"], xj) if self._plasma.size else None
+            try:
+                J, _, _, aux = model.linearize(sol["x"], sol["aux"], field, extra=extra)
+            except RuntimeError as error:  # no linearization at this state
+                raise TrialRejected(str(error)) from error
+            state, mask, params = aux
+            sol.update(aux=aux, state=state, mask=mask, params=params,
+                       rows=np.asarray(model._rows(state, params, field)),
+                       values=np.asarray(self._rows(state, params, xj)))
+            self.stats["linearizations"] += 1
+            return J
+
+        try:
+            J = linearized()
+            for _ in range(GRADIENT_POLISH_ROUNDS):
+                if follow:  # the label rows set at this round's start, where they vanish (the same linearization)
+                    model.set_label_rows(sol["x"], J)
+                    J = linearized()
+                sol["radius"] = model._radius  # the radius this round starts with: the trials near x start with it
+                try:  # the fit continued from the Jacobian at the fit, to polish_tol
+                    polished = model.solve_boundary(
+                        self._params_at(xj), self.field(xj), x0=sol["x"], jacobian=J[:, :n_fit],
+                        ftol=tol, max_nfev=self.boundary_max_nfev, slow_cost=1.0 - polish_tol)
+                except (VmecError, RuntimeError):  # no polish: the fit's own Jacobian stands
+                    break
+                self.stats["boundary_evaluations"] += polished["nfev"]
+                self.stats["linearizations"] += polished["njev"]
+                if np.array_equal(polished["x"], sol["x"]):  # no step on its own Jacobian: J is the fit's, and stays
+                    break
+                self.stats["polish_gain"] = float(
+                    1.0 - (polished["rows"] @ polished["rows"]) / (sol["rows"] @ sol["rows"]))
+                sol.update(x=polished["x"], aux=polished["aux"])
+                J = linearized()  # the gradient needs the Jacobian at the point it is taken at
+                self._count("polish_rounds")
+            else:
+                self._count("polish_capped")  # still moving after the last round: a trial here may move a little
+        finally:
+            if follow and held is not None and model._labels is not held:  # the next trial fits under the
+                model._labels, model._last_linearize = held, None  # accepted point's rows
+        sol["J"] = J
+        return J
+
+    def _linearize(self, x, sol):
+        """Every row's design gradient at ``sol`` (cached), at its polished fit (``method.gradient``)."""
+        if "gradients" in sol:
+            return sol["gradients"]
+        if self.method.gradient == "exact":
+            return exact_linearize(self, x, sol)
+        return self._gauss_newton_linearize(x, sol)
+
+    def _gauss_newton_linearize(self, x, sol):
+        """The Gauss-Newton gradient: ``H = J_b^T J_b`` (plus the label rows' own curvature)."""
+        model, xj = self.model, jnp.asarray(x)
+        n_fit = model.x0.size  # boundary and bootstrap-current coordinates
+        J = self._fit_jacobian(x, sol)
+        J_b, J_p = J[:, :n_fit], J[:, n_fit:]
+        state, params = sol["state"], sol["params"]
+        params_bar = self._pullback(state, sol["mask"], params, xj, model.stored_bands(params, state, sol["mask"]))
+        G_b, G_x = map(np.asarray, self._coordinates(params, jnp.asarray(sol["x"]), xj, params_bar))
+        S = model.label_rows_curvature(sol["x"], params)
+        gradients = np.asarray(self._direct(state, params, xj)) + G_x
+        # The fit's response db = -response @ dr to a change dr of its rows (implicit function theorem).  The trials
+        # near this point predict their boundary with the same matrix, so a trial's first-order change is the
+        # gradient's (a different solve, as a minimum-norm least squares, moves the boundary differently along the
+        # nearly flat directions, and rows that see them, as the coil-plasma clearance, then disagree with it).
+        if S is None:
+            Q, R = np.linalg.qr(J_b)
+            response = np.linalg.solve(R, Q.T)
+        else:  # nonlinear label rows: J^T J + sum g Hess g (their curvature; not the interface rows')
+            response = np.linalg.solve(J_b.T @ J_b + S, J_b.T)
+        lam = response.T @ G_b.T  # residual-space multipliers, a column per row
+        gradients -= np.stack([np.asarray(self._field_vjp(state, params, xj, jnp.asarray(column), model._labels))
+                               for column in lam.T])
+        gradients[:, self._plasma] -= lam.T @ J_p
+        self._anchor = dict(x=np.asarray(x, dtype=float).copy(), b=sol["x"], J_b=J_b, J_p=J_p, response=response,
+                            state=state,
+                            params=params, cost=0.5 * sol["rows"] @ sol["rows"], radius=sol.get("radius"))
+        self._record_linearization(x, sol, gradients, None)
+        sol["gradients"] = gradients
+        sol.pop("J", None)
+        return gradients
+
+    def _value(self, x):
+        return float(self._record(x)["values"][0])
+
+    def _value_gradient(self, x):
+        sol = self._record(x)
+        gradients = self._linearize(x, sol)
+        return float(sol["values"][0]), gradients[0].copy()
+
+    def constraint_values(self, x):
+        """The quantities' values, in their units."""
+        return self._record(x)["values"][1:].copy()
+
+    def constraint_jac(self, x):
+        """The quantities' design gradients."""
+        return self._linearize(x, self._record(x))[1:].copy()
+
+    def nonlinear_constraint(self, lower, upper, *, scales=1.0):
+        """Bound the quantities supplied to ``from_loss``, in their units (the trust region's constraint-model test
+        reads these bounds)."""
+        if self._trust is not None:
+            self._trust.record_bounds(lower, upper, scales)
+        return _nonlinear_constraint(self.constraint_values, self.constraint_jac, lower, upper, scales)
+
+    def accept_x(self, x):
+        """Promote an evaluated point after the optimizer accepts it and drop the other trials.
+
+        The trust region is updated from the step.  With label rows they are set again at its fit, where they vanish;
+        with the hard labelling its reference moves to the fit: no value of the point changes.  A candidate whose
+        trial was rejected (SLSQP can ask for the gradient at one) raises
+        :class:`~vmex.core.errors.TrialRejected`, which ends that SLSQP run; :func:`vmex.core.optimize.minimize`
+        restarts it from the accepted point."""
+        x = np.asarray(self._x(x), dtype=float)
+        key = x.tobytes()
+        if key not in self._cache:
+            raise ValueError("evaluate the candidate before accepting it")
+        if self._cache[key] is None:
+            raise TrialRejected("the optimizer accepted a rejected candidate: " + self._rejections.get(key, ""))
+        if self._trust is not None and self.accepted is not None:
+            before = self.accepted.parameters
+            previous = self._cache.get(before.tobytes())
+            self._trust.accepted_step(before, x, None if previous is None else float(previous["values"][0]),
+                                      float(self._cache[key]["values"][0]), np.asarray(self.scales, dtype=float),
+                                      self._linear, self._log)
+        if self.model.labelling == "flat_arc":
+            self._set_label_rows(x)
+        self.accepted, self.accepted_step = _AcceptedPoint(x.copy()), self.accepted_step + 1
+        self._cache = {key: self._cache[key]}
+        if self.model.hard_labelling:
+            _hard.rebase(self, x)
+
+    def label_share(self, x):
+        """The label rows' share of ``x``'s boundary-fit cost (0 without label rows, and where they were set)."""
+        model = self.model
+        if model._labels is None:
+            return 0.0
+        sol = self._record(x)
+        r = np.asarray(model._rows(sol["state"], sol["params"], self.field(jnp.asarray(self._x(x)))))
+        g = r[model._n_interface:model._n_interface + model._labels[0].shape[0]]
+        return float(g @ g / (r @ r))
+
+    def state(self, x):
+        """``(state, params)`` of ``x``'s free boundary (``params`` the ``ImplicitParams`` it was solved at)."""
+        sol = self._record(x)
+        return sol["state"], sol["params"]
+
+    def boundary_residual(self, x) -> BoundaryResidual:
+        """The three interface conditions at ``x``'s free boundary."""
+        sol = self._record(x)
+        return self.model.boundary_residual(sol["state"], sol["params"], self.field(jnp.asarray(x)))
+
+    def equilibrium_from_x(self, x, *, rtol=1e-6):
+        """The free-boundary equilibrium of ``x`` as an ``Equilibrium`` (fixed-boundary solve on its boundary).
+
+        The re-solve starts from the state of ``x`` the optimizer used; if it moves that state by more than ``rtol``
+        (largest relative change of any field) a warning reports it, so the returned equilibrium never silently
+        differs from the optimizer's.
+        """
+        from .optimize import solve_equilibrium
+
+        sol = self._record(x)
+        eq = solve_equilibrium(self.model._im.input_with_params(self.model.fixed, sol["params"]),
+                               initial_state=sol["state"])
+        moved = max(float(np.max(np.abs(np.asarray(a) - np.asarray(b)))
+                          / max(float(np.max(np.abs(np.asarray(b)))), 1e-300))
+                    for a, b in zip(jax.tree.leaves(eq.state), jax.tree.leaves(sol["state"])) if np.size(b))
+        if not moved <= rtol:
+            import warnings
+
+            warnings.warn(f"the reporting re-solve moved the optimizer's state by {moved:.2e} (> {rtol:g})",
+                          RuntimeWarning, stacklevel=2)
+        return eq
+
+    def close(self):
+        """Drop the cached trials but the accepted one."""
+        key = self.accepted.parameters.tobytes()
+        self._cache = {k: v for k, v in self._cache.items() if k == key}
+
+
+@dataclass(frozen=True)
+class _AcceptedPoint:
+    parameters: np.ndarray
+

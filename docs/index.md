@@ -178,4 +178,5 @@ explanation/index
 project/ecosystem
 project/references
 project/repo-size
+project/three-term-method
 ```

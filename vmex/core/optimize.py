@@ -199,10 +199,9 @@ __all__ = [
     "quasi_isodynamic_residual",  # noqa: F822 - provided lazily by __getattr__ below
     "boozer_modes_from_wout",  # noqa: F822 - provided lazily by __getattr__ below
     "quasi_isodynamic_residual_from_wout",  # noqa: F822 - provided lazily by __getattr__ below
+    "GammaAlpha",  # noqa: F822 - provided lazily by __getattr__ below
     "GammaC",  # noqa: F822 - provided lazily by __getattr__ below
-    "GammaCSmooth",  # noqa: F822 - provided lazily by __getattr__ below
-    "gamma_c_state",  # noqa: F822 - provided lazily by __getattr__ below
-    "gamma_c_smooth_state",  # noqa: F822 - provided lazily by __getattr__ below
+    "fast_ion_from_state",  # noqa: F822 - provided lazily by __getattr__ below
 ]
 
 Array = Any
@@ -214,11 +213,11 @@ def __getattr__(name: str):  # PEP 562 lazy re-export
     if name in ("RedlBootstrapMismatch", "BootstrapFiniteNuResidual"):
         from . import bootstrap
         return getattr(bootstrap, name)
-    # gammac.py sits on the stability/turbulence field-line lane; the lazy
-    # re-export keeps the fast-ion proxy import-light like the f_boot term.
-    if name in ("GammaC", "GammaCSmooth", "gamma_c_state", "gamma_c_smooth_state"):
-        from . import gammac
-        return getattr(gammac, name)
+    # fastion.py needs the optional NEO_JAX; the lazy re-export keeps the
+    # fast-ion proxies import-light like the f_boot term.
+    if name in ("GammaAlpha", "GammaC", "fast_ion_from_state"):
+        from . import fastion
+        return getattr(fastion, name)
     if name in ("quasi_isodynamic_residual", "boozer_modes_from_wout",
                 "quasi_isodynamic_residual_from_wout"):
         from . import qi
@@ -483,6 +482,9 @@ def solve_equilibrium(
     iteration cap, using the same names as the optimization problem API.
     Force-balance polishing is strictly opt-in: the default
     ``polish_force_balance=False`` returns the ordinary converged VMEC state.
+    ``hold_m1=True`` (a :func:`~vmex.core.multigrid.solve_multigrid` keyword)
+    holds the m=1 constrained coordinate on the initial guess, as the
+    implicit lanes do; the default releases it as VMEC2000 does.
     """
     if forward_ftol is not None and "ftol_array" in solve_kwargs:
         raise ValueError("forward_ftol and ftol_array cannot both be supplied")

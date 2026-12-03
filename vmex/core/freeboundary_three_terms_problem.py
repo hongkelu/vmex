@@ -10,8 +10,9 @@ Terms:
 
 - Label rows: rows that hold the boundary's poloidal labelling along the fit's nearly flat tangential directions
   (the tangential hold: ``labelling="flat_arc"``, the default, at its weight 3e-2 and normal-share cutoff 0.1; see
-  :data:`~vmex.core.freeboundary_three_terms.LABEL_WEIGHTS`).  ``label_weight=0`` has none; ``labelling="hard"``
-  has none either and fits normal displacements only (:mod:`vmex.core.freeboundary_hard_label`).
+  :data:`~vmex.core.freeboundary_three_terms.LABEL_WEIGHTS`).  ``label_weight=0`` has none;
+  ``labelling="normal_subspace"`` (alias ``"hard"``) has none either and fits normal-subspace displacements only
+  (:mod:`vmex.core.freeboundary_normal_subspace`).
 - Follow: the label rows are set again at every accepted point (and by the Gauss-Newton polish at every one of its
   rounds), where they vanish.  A trial's fit starts under the accepted point's rows.
 - Anchor: the last linearized point, normally the last accepted one.  Its Jacobian starts the next trials' fits, and
@@ -46,7 +47,7 @@ import jax
 import jax.numpy as jnp
 
 from .errors import TrialRejected, VmecError
-from . import freeboundary_hard_label as _hard
+from . import freeboundary_normal_subspace as _normal_subspace
 from .freeboundary_three_terms import BoundaryResidual, ThreeTermsConfig, ThreeTermsModel
 from .freeboundary_three_terms_gradient import exact_linearize
 from .freeboundary_three_terms_polish import cold_fit_in_rounds, hybrid_polish
@@ -141,6 +142,9 @@ class ThreeTermsMethod:
     shaping: tuple[float, float] | None = (0.1, 3.0)
     merit: float = 0.1
     merit_relative: bool = True
+    gauge_reset_residual: float | None = 5e-4
+    gauge_reset_label_ratio: float | None = 1.8
+    gauge_reset_cooldown: int = 5
     verbose: bool = False
 
     def __post_init__(self) -> None:
@@ -334,7 +338,11 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self._pullback = jax.jit(pullback)
 
         self._build_coordinates()
-        self._direct = jax.jit(jax.jacrev(rows, argnums=2))
+        def direct_jac(state, params, x):
+            n_rows = jax.eval_shape(rows, state, params, x).size
+            _, vjp_fn = jax.vjp(lambda z: rows(state, params, z), x)
+            return jax.lax.map(lambda e: vjp_fn(e)[0], jnp.eye(n_rows), batch_size=model.chunk)
+        self._direct = jax.jit(direct_jac)
         self._field_vjp = jax.jit(lambda state, params, x, lam, labels: jax.vjp(
             lambda z: model.rows(state, params, model.labelled(field_from_parameters(z), labels)), x)[1](lam)[0])
         self._field_jvp = jax.jit(lambda state, params, x, dx, labels: jax.jvp(
@@ -356,14 +364,14 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                 deck = deck.change_resolution(mpol=int(fixed.mpol), ntor=int(fixed.ntor))
             self._start = model.coordinates(deck)
         self._start_key = x0.tobytes()
-        if model.hard_labelling and self._start is not None:
+        if model.normal_subspace and self._start is not None:
             # the reference at the start's own boundary: the saved fit is d = 0, exactly representable
-            self._start = _hard.gauge_at_start(model, self._start)
+            self._start = _normal_subspace.gauge_at_start(model, self._start)
             self._build_coordinates()
         # Every key the class writes (the class docstring describes them).
         self.stats = dict(trials=0, failed=0, rejection_reasons={}, boundary_evaluations=0, linearizations=0,
                           fit_ftol=0, fit_stalled=0, fit_radius=0, fit_max_nfev=0, fit_as_saved=0,
-                          label_directions=0, label_sets=0,
+                          label_directions=0, label_sets=0, gauge_resets=0,
                           polish_rounds=0, polish_capped=0, polish_gain=0.0)
         self.accepted = None  # no accepted point during the seed solve
         if self._solve(x0) is None:
@@ -371,9 +379,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self._gate = self.method.trial_gate
         if model.labelling == "flat_arc":  # the seed fit's rows, as at an accepted step (its polish set the same)
             self._set_label_rows(x0)
-        if model.hard_labelling and getattr(model, "_hard", None) is None:
-            # the seed was solved and polished without labels: its labelling is the boundary's own, frozen here
-            _hard.gauge_at_fit(self, x0)
+        if model.normal_subspace and getattr(model, "_normal_subspace", None) is None:
+            # the seed was solved and polished without labels: its gauge is frozen here
+            _normal_subspace.gauge_at_fit(self, x0)
         self.accepted, self.accepted_step = _AcceptedPoint(x0.copy()), 0
         super().__init__(x0, names=names, scales=scales, fun=self._value, value_and_grad=self._value_gradient,
                          metadata={"holder": {"failed_trials": 0}})
@@ -386,20 +394,35 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             print(message, flush=True)
 
     def _build_coordinates(self):
-        """Compile the map of ``ImplicitParams`` cotangents onto the model coordinates and the design (again after
-        the hard labelling changed the model's ``with_boundary``)."""
+        """Compile the map of ``ImplicitParams`` cotangents onto the model coordinates and the design.
+
+        Under the normal-subspace gauge, ``(bj, Tj)`` are passed as dynamic JAX array arguments to a single compiled
+        function so :func:`~vmex.core.freeboundary_normal_subspace.rebase` never recompiles or leaks XLA executables."""
         model, params_at = self.model, self._params_at_raw
+        ns = getattr(model, "_normal_subspace", None)
+        if ns is None:
+            @jax.jit
+            def coordinates(params, b, x, params_bar):
+                _, b_vjp = jax.vjp(lambda z: model.with_boundary(params, z), b)
+                _, x_vjp = jax.vjp(lambda z: params_at(model.params0, z), x)
+                return jax.lax.map(lambda bar: (b_vjp(bar)[0], x_vjp(bar)[0]), params_bar, batch_size=4)
 
-        @jax.jit
-        def coordinates(params, b, x, params_bar):
-            """``ImplicitParams`` cotangents onto the model coordinates ``b`` and onto ``x`` (plasma parameters)."""
-            _, b_vjp = jax.vjp(lambda z: model.with_boundary(params, z), b)
-            _, x_vjp = jax.vjp(lambda z: params_at(model.params0, z), x)
-            # a few rows at a time: a vmap over every row materializes each row's reverse-pass intermediates at once
-            # (23.8 GiB on pwO at 16 x 16); the result is the same
-            return jax.lax.map(lambda bar: (b_vjp(bar)[0], x_vjp(bar)[0]), params_bar, batch_size=4)
+            self._coordinates = coordinates
+        else:
+            if getattr(self, "_coordinates_ns_jit", None) is None:
+                base_wb = ns["base_with_boundary"]
 
-        self._coordinates = coordinates
+                @jax.jit
+                def _coords_ns(params, b, x, params_bar, bj, Tj):
+                    nd = Tj.shape[1]
+                    _, b_vjp = jax.vjp(lambda z: base_wb(params, jnp.concatenate([bj + Tj @ z[:nd], z[nd:]])), b)
+                    _, x_vjp = jax.vjp(lambda z: params_at(model.params0, z), x)
+                    return jax.lax.map(lambda bar: (b_vjp(bar)[0], x_vjp(bar)[0]), params_bar, batch_size=4)
+
+                self._coordinates_ns_jit = _coords_ns
+            st = ns["state"]
+            self._coordinates = lambda params, b, x, params_bar: self._coordinates_ns_jit(
+                params, b, x, params_bar, st["bj"], st["Tj"])
 
     def _record_linearization(self, x, sol, gradients, noise):
         """The linearization at ``x`` the step control reads: values, gradients in scaled coordinates, noise."""
@@ -435,7 +458,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                 return self._reject(key, reason)
         self.stats["trials"] += 1
         params, field = self._params_at(jnp.asarray(x)), self.field(jnp.asarray(x))
-        if self.model.labelling == "flat_arc" and not self._anchor and self.accepted is not None:
+        if (self.model.labelling == "flat_arc" or self.model.normal_subspace) and not self._anchor and self.accepted is not None:
             # follow: the accepted point's Jacobian starts every trial's fit, whatever the caller asked first
             at = self.accepted.parameters
             self._linearize(at, self._cache[at.tobytes()])
@@ -547,6 +570,22 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         state's."""
         if "J" in sol:
             return sol["J"]
+        if sol.pop("_rebased", False):
+            # After rebase/gauge_at_fit/reset_gauge the boundary itself did not move; only the normal-subspace basis
+            # changed, so refresh the exact Jacobian directly without running a redundant second polish.
+            xj = jnp.asarray(x)
+            field = self.field(xj)
+            extra = self._plasma_directions(sol["params"], xj) if self._plasma.size else None
+            try:
+                J, _, _, aux = self.model.linearize(sol["x"], sol["aux"], field, extra=extra)
+            except RuntimeError as error:
+                raise TrialRejected(str(error)) from error
+            state, mask, params = aux
+            sol.update(aux=aux, state=state, mask=mask, params=params,
+                       rows=np.asarray(self.model._rows(state, params, field)),
+                       values=np.asarray(self._rows(state, params, xj)), J=J)
+            self.stats["linearizations"] += 1
+            return J
         if self.method.polish == "hybrid":
             return hybrid_polish(self, x, sol)
         return self._gauss_newton_polish(x, sol)
@@ -690,8 +729,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             self._set_label_rows(x)
         self.accepted, self.accepted_step = _AcceptedPoint(x.copy()), self.accepted_step + 1
         self._cache = {key: self._cache[key]}
-        if self.model.hard_labelling:
-            _hard.rebase(self, x)
+        if self.model.normal_subspace:
+            if not _normal_subspace.maybe_reset_gauge(self, x):
+                _normal_subspace.rebase(self, x)
 
     def label_share(self, x):
         """The label rows' share of ``x``'s boundary-fit cost (0 without label rows, and where they were set)."""

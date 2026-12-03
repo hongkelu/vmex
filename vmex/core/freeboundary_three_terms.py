@@ -278,9 +278,10 @@ ACCEPTED_RESIDUAL = 1e-2
 #: drift.  An older finding without the normal-share cutoff (rows at 1e-3 on every weak direction, the shape ones
 #: included) stiffened the fit's shape directions and held it off the free boundary: the cutoff is what keeps the
 #: hold from biasing B.n.  ``label_weight=0`` gives the fit without rows (the model names that labelling
-#: ``"none"``); ``"hard"`` has no rows either: its unknowns are normal displacements only
-#: (:mod:`vmex.core.freeboundary_hard_label`).
-LABEL_WEIGHTS = {"flat_arc": 3e-2, "equal_arc": 1e-3, "anchored": 1e-2, "equal_arc_follow": 1e-3, "hard": 0.0}
+#: ``"none"``); ``"normal_subspace"`` (alias ``"hard"``) has no rows either: its unknowns are normal-subspace
+#: displacements only (:mod:`vmex.core.freeboundary_normal_subspace`).
+LABEL_WEIGHTS = {"flat_arc": 3e-2, "equal_arc": 1e-3, "anchored": 1e-2, "equal_arc_follow": 1e-3,
+                 "normal_subspace": 0.0, "hard": 0.0}
 #: The labellings whose rows hold an arc-length distribution set at a fit (:meth:`ThreeTermsModel.set_label_rows`):
 #: ``"flat_arc"`` along the flat tangential directions, ``"equal_arc_follow"`` along every direction.
 HELD_LABELLINGS = ("flat_arc", "equal_arc_follow")
@@ -313,10 +314,10 @@ class ThreeTermsConfig:
           sets the rows at its fit without them; the single-stage problem sets them at the seed and again at every
           accepted point, where they vanish.  At ``label_weight=0`` there are no rows, and the boundary is the
           interface rows' own least squares.
-        - ``"hard"`` has no label rows: the single-stage problem's unknowns are the normal displacements of a
-          reference surface alone, the reference moved to the fit at every accepted point
-          (:mod:`vmex.core.freeboundary_hard_label`).  The alternative to the hold, with an exact labelling; the
-          standalone solve fits it as ``"none"``.
+        - ``"normal_subspace"`` (alias ``"hard"``) has no label rows: the single-stage problem's unknowns are the
+          exact 3D-normal subspace displacements of a reference surface alone, the reference moved to the fit at every
+          accepted point (:mod:`vmex.core.freeboundary_normal_subspace`).  The alternative to the hold, with an exact
+          gauge; the standalone solve fits it as ``"none"``.
         - ``"equal_arc"`` asks for equal arc length on every toroidal cut of the current surface, and a zero phase of
           its ``m = 1`` part.
         - ``"anchored"`` penalizes the tangential offset of the boundary points from a reference boundary, the
@@ -419,7 +420,8 @@ class ThreeTermsConfig:
         return dict(max_mode=self.max_mode, nphi=int(self.nphi), ntheta=int(self.ntheta), digits=self.digits,
                     weights=tuple(self.weights), net_current_weight=self.net_current_weight,
                     label_weight=self.resolved_label_weight, label_normal_share=float(self.label_normal_share),
-                    labelling=self.labelling if self.resolved_label_weight or self.labelling == "hard" else "none",
+                    labelling=("normal_subspace" if self.labelling in ("normal_subspace", "hard")
+                               else (self.labelling if self.resolved_label_weight else "none")),
                     quadrature=self.quadrature, chunk=self.chunk,
                     bootstrap=self.bootstrap, bootstrap_helicity=self.bootstrap_helicity,
                     bootstrap_weight=self.bootstrap_weight, fixed_boundary=self.fixed_boundary)
@@ -620,8 +622,9 @@ class ThreeTermsModel:
             raise ValueError(f"labelling must be one of {list(LABEL_WEIGHTS)}, got {labelling!r}")
         if label_weight is None:
             label_weight = LABEL_WEIGHTS[labelling]
-        # "hard": no labelling rows; the problem gives the model normal-displacement coordinates instead
-        self.hard_labelling = labelling == "hard" and not fixed_boundary
+        # "normal_subspace" (alias "hard"): no labelling rows; the problem gives the model normal-subspace coordinates
+        self.normal_subspace = labelling in ("normal_subspace", "hard") and not fixed_boundary
+        self.hard_labelling = self.normal_subspace  # backwards-compatible alias
         if not label_weight or fixed_boundary:  # no labelling rows (a fixed boundary has no labelling to fix)
             labelling, label_weight = "none", 0.0
         self.label_normal_share = float(label_normal_share)

@@ -164,8 +164,8 @@ Free boundary
 .. automodule:: vmex.core.freeboundary_three_terms_steps
    :members: TrustRegion
 
-.. automodule:: vmex.core.freeboundary_hard_label
-   :members: gauge, rebase, normal_basis
+.. automodule:: vmex.core.freeboundary_normal_subspace
+   :members: gauge, rebase, maybe_reset_gauge, normal_basis
 
 .. automodule:: vmex.core.extender
    :members:

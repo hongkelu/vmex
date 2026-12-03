@@ -107,8 +107,10 @@ def test_three_terms_config_validates_and_follows_the_deck(tmp_path):
     assert vj.ThreeTermsConfig().model_options()["label_normal_share"] == 0.1
     with pytest.raises(ValueError, match="label_normal_share"):
         vj.ThreeTermsConfig(label_normal_share=0.0)
-    hard = vj.ThreeTermsConfig(labelling="hard").model_options()  # no rows: normal-displacement unknowns instead
-    assert hard["labelling"] == "hard" and hard["label_weight"] == 0.0
+    ns = vj.ThreeTermsConfig(labelling="normal_subspace").model_options()  # no rows: normal-subspace gauge
+    assert ns["labelling"] == "normal_subspace" and ns["label_weight"] == 0.0
+    hard = vj.ThreeTermsConfig(labelling="hard").model_options()  # backwards-compatible alias
+    assert hard["labelling"] == "normal_subspace" and hard["label_weight"] == 0.0
     options = vj.ThreeTermsConfig(labelling="equal_arc", label_weight=0.0).model_options()
     assert options["labelling"] == "none" and options["label_weight"] == 0.0
     # at weight 0 every labelling is the no-label model

@@ -1248,11 +1248,15 @@ def vacuum_iota(inp: VmecInput, *, device=None) -> Callable[[Array, Array], Arra
     """
     from . import implicit as imp
 
+    ftol_vac = np.array(inp.ftol_array, dtype=float).ravel()
+    ftol_vac[-1] = min(float(ftol_vac[-1]), 1e-15)
     vacuum = dataclasses.replace(inp, pres_scale=0.0, curtor=0.0, ncurr=1, pcurr_type="power_series",
                                  ac=np.zeros_like(np.asarray(inp.ac, dtype=float)), ac_aux_s=None, ac_aux_f=None,
-                                 lfreeb=False)
+                                 ftol_array=ftol_vac, lfreeb=False)
     device = jax.devices()[0] if device is None else device
-    cfg = imp.make_config(vacuum, multigrid=True, hot_restart=True, device=device)
+    # Near an axisymmetric tokamak (iota_vac ~ 0) the vacuum lambda mode has O(1e-6) unpreconditioned gauge residual
+    # even at 1e-15 VMEC convergence; refine_tol=1e-3 keeps its adjoint finite while still catching failed solves.
+    cfg = dataclasses.replace(imp.make_config(vacuum, multigrid=True, hot_restart=True, device=device), refine_tol=1e-3)
     base = imp.params_from_input(vacuum, device=device)
     imp.runtime_from_params(base, cfg)  # build its setup here: the setup cannot be traced inside a jit
 
@@ -2350,6 +2354,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
         if np.array_equal(x, accepted):
             return
         if promote is not None:  # before the gradient: promotion sets what the problem linearizes
+            problem.fun(x)  # cache hit in the normal path; avoids ValueError if SLSQP backtracks to an uncached u
             promote(x)
             # the problem's point from here on, even if its gradient is rejected
             accepted, accepted_gradient, accepted_value = x.copy(), np.full(x.size, np.nan), problem.fun(x)

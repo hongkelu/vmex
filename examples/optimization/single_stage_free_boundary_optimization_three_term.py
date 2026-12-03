@@ -158,6 +158,7 @@ REGRID_MIN_ITERATIONS = 60000      # least VMEC iteration cap of a restart on an
 REACTOR_R0, REACTOR_B0, REACTOR_N0, REACTOR_T0 = 8.0, 6.0, 1.5e20, 15.0e3   # m, T, 1/m^3, eV
 PRESSURE_SHAPE = (1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0)   # (1 - s)(1 - s^5), the power series in s of ne Te
 REDL_N_LAMBDA, REDL_TOLERANCE = 32, 1e-3  # the Redl rows are every VMEC half-grid surface (redl_surfaces)
+REDL_RMS = False  # constrain sqrt(redl) <= sqrt(REDL_TOLERANCE) for a non-vanishing gradient near 0
 PICARD_ITERATIONS, PICARD_TOLERANCE, PICARD_RELAX = 10, 1e-3, 1.0
 BOOTSTRAP_BETA_STEP = 0.01        # a larger BETA is ramped in with its bootstrap current, in steps of at most this
 OHMIC_CURRENT = None              # set (A): the seed ramp's prescribed current, blended into the bootstrap one
@@ -321,9 +322,9 @@ if COIL_CASE == "qiw7x-beta-merc":  # zero net current, as W7-X: no bootstrap ro
 FIXED_NORMAL_FIELD_WEIGHT, FIXED_NORMAL_FIELD_LIMIT = 1.0e3, 8e-3
 FIXED_BOUNDARY_STEP = 0.1          # boundary design step, times the ESS scale (alpha 1.2) and DESIGN_STEP_SCALE
 RECIPE = COIL_CASE.replace("-tok", "")  # the tokamak-seed variant of a recipe case runs its recipe
-if RECIPE in ("qa4-beta-merc", "qh4-beta-A8-merc", "qi6-beta-A8", "qi6-beta-A8-merc"):
+if RECIPE in ("qa4-beta", "qa4-beta-merc", "qh4-beta-A8-merc", "qi6-beta-A8", "qi6-beta-A8-merc"):
     BETA, BOOTSTRAP, COIL_POINT_ROWS, SAVE_EVERY = 0.025, True, True, 5
-    if RECIPE == "qa4-beta-merc":
+    if RECIPE in ("qa4-beta", "qa4-beta-merc"):
         VACUUM_IOTA_FLOOR, IOTA_CEILING, CURRENT_CONSTRAINT = 0.31, 0.495, True
         COIL_SURFACE_DISTANCE_LIMIT = 0.15  # 25 % below the 0.20 m its coil limits are scaled with
     elif RECIPE == "qh4-beta-A8-merc":
@@ -793,12 +794,21 @@ def parse_args(argv=None):
                         "boundary and state it resumes at) and input.final")
     parser.add_argument("--seed-run", type=Path, help="start from another run's input.run and coils.initial.json "
                         "(its calibrated deck and fitted coils), skipping the bootstrap ramp and the coil fit")
-    parser.add_argument("--labelling", choices=("flat_arc", "hard", "equal_arc", "equal_arc_follow"),
+    parser.add_argument("--labelling", choices=("flat_arc", "normal_subspace", "hard", "equal_arc", "equal_arc_follow"),
                         default="flat_arc",
-                        help="the boundary's poloidal labelling: the tangential hold (flat_arc), normal-displacement "
-                        "unknowns only (hard), equal arc length of the current surface, the control (equal_arc), or "
-                        "the control's rows held at the last accepted point's arc distribution, set again at every "
-                        "accepted step (equal_arc_follow); see vmex.ThreeTermsConfig")
+                        help="the boundary's poloidal gauge: the tangential hold (flat_arc), normal-subspace gauge "
+                        "(normal_subspace, alias hard), equal arc length of the current surface (equal_arc), or "
+                        "equal_arc_follow; see vmex.ThreeTermsConfig")
+    parser.add_argument("--redl-tol", type=float, help="override REDL_TOLERANCE for bootstrap self-consistency")
+    parser.add_argument("--redl-rms", action="store_true",
+                        help="constrain sqrt(redl + 1e-16) <= sqrt(REDL_TOLERANCE) for non-vanishing gradient near 0")
+    parser.add_argument("--current-knots", type=int, help="override CURRENT_KNOTS for spline current DOFs")
+    parser.add_argument("--bootstrap-in-solve", action="store_true",
+                        help="solve Redl bootstrap current inside every free-boundary fit (all half-mesh knots)")
+    parser.add_argument("--bootstrap-weight", type=float, default=100.0,
+                        help="row weight of bootstrap equations inside ThreeTermsModel (default 100.0)")
+    parser.add_argument("--boundary-ftol", type=float, help="override BOUNDARY_FTOL (default 1e-3)")
+    parser.add_argument("--trial-gate", type=float, help="override ThreeTermsMethod.trial_gate (default 1e-2)")
     parser.add_argument("--label-weight", type=float, help="the label rows' weight (default: the labelling's, 3e-2 "
                         "for flat_arc; 0: no rows)")
     parser.add_argument("--label-normal-share", type=float, help="flat_arc: the normal-share cutoff of the held "
@@ -816,6 +826,21 @@ def parse_args(argv=None):
     if args.save_every is not None:
         global SAVE_EVERY
         SAVE_EVERY = args.save_every
+    if args.redl_tol is not None:
+        global REDL_TOLERANCE
+        REDL_TOLERANCE = args.redl_tol
+    if args.redl_rms:
+        global REDL_RMS
+        REDL_RMS = True
+    if args.current_knots is not None:
+        global CURRENT_KNOTS
+        CURRENT_KNOTS = args.current_knots
+    if args.bootstrap_in_solve:
+        global BOOTSTRAP_IN_SOLVE, CURRENT_CONSTRAINT
+        BOOTSTRAP_IN_SOLVE, CURRENT_CONSTRAINT = True, False
+    if args.boundary_ftol is not None:
+        global BOUNDARY_FTOL
+        BOUNDARY_FTOL = args.boundary_ftol
     args.coils = COILS_FILE if args.restart is None else args.restart / "coils.json"
     return args
 
@@ -1048,7 +1073,9 @@ def fixed_normal_field(inp, chart, wout):
     """``(state, runtime, x) -> rms((B_coils + B_plasma).n/|B|)`` on the fixed boundary, B_plasma by virtual casing
     (quadrature planned on ``wout``'s boundary, as the free arm's ``(4 nfp VC_GRID, 2 VC_GRID)``)."""
     from vmex.core import virtual_casing as vc
+    from vmex.core.wout import read_wout
 
+    wout = read_wout(str(wout)) if isinstance(wout, (str, Path)) else wout
     plan = vc.plan_vc_precision(vc.surface_field_data_from_wout(wout, nphi=VC_GRID, ntheta=VC_GRID), digits=4,
                                 quad_nt=4 * int(inp.nfp) * VC_GRID, quad_np=2 * VC_GRID)
 
@@ -1119,8 +1146,13 @@ def constraint_rows(inp, chart, redl, normal_field=None):
     if IOTA_CEILING:  # scaled by the floor, as the floor row
         rows.append(Row("max_abs_iota", "state", max_abs_iota, -np.inf, IOTA_CEILING - IOTA_MARGIN, IOTA_FLOOR))
     if redl is not None:
-        rows.append(Row("bootstrap_mismatch", "state", bootstrap_mismatch(inp, redl, "gpu"),
-                        -np.inf, REDL_TOLERANCE, REDL_TOLERANCE))
+        bm = bootstrap_mismatch(inp, redl, "gpu")
+        if REDL_RMS:
+            tol_rms = math.sqrt(REDL_TOLERANCE)
+            rows.append(Row("bootstrap_mismatch", "state", lambda s, r, _bm=bm: jnp.sqrt(_bm(s, r) + 1e-16),
+                            -np.inf, tol_rms, tol_rms))
+        else:
+            rows.append(Row("bootstrap_mismatch", "state", bm, -np.inf, REDL_TOLERANCE, REDL_TOLERANCE))
     if MERCIER_FLOOR is not None:
         rows.append(Row("mercier", "state", mercier_row, MERCIER_FLOOR + MERCIER_MARGIN, np.inf, 1.0,
                         count=MERCIER_BANDS))
@@ -1169,7 +1201,8 @@ def method_from_args(args):
     shaping = None if args.shaping in (None, "", "none") else tuple(float(v) for v in args.shaping.split(":"))
     if args.method == "gauss_newton":
         return vj.ThreeTermsMethod.gauss_newton(verbose=True)
-    return vj.ThreeTermsMethod(verbose=True, trust_max=args.trust_max, shaping=shaping)
+    extra = {} if args.trial_gate is None else dict(trial_gate=args.trial_gate, seed_gate=min(1e-3, args.trial_gate))
+    return vj.ThreeTermsMethod(verbose=True, trust_max=args.trust_max, shaping=shaping, **extra)
 
 
 def build_problem(args, inp, chart, target, rows, profiles, regrid, normal_field=None):
@@ -1194,7 +1227,8 @@ def build_problem(args, inp, chart, target, rows, profiles, regrid, normal_field
                                    nphi=VC_GRID, ntheta=VC_GRID, chunk=CHUNK,
                                    quadrature=(4 * int(inp.nfp) * VC_GRID, 2 * VC_GRID),
                                    bootstrap=profiles,
-                                   bootstrap_helicity=REDL_HELICITY, fixed_boundary=args.fixed_boundary),
+                                   bootstrap_helicity=REDL_HELICITY, bootstrap_weight=args.bootstrap_weight,
+                                   fixed_boundary=args.fixed_boundary),
         method=method_from_args(args),
         boundary_ftol=BOUNDARY_FTOL, boundary_max_residual=None if args.fixed_boundary else BOUNDARY_MAX_RESIDUAL,
         # a restart resumes at its saved state, or on another radial grid at its saved deck
@@ -1345,7 +1379,7 @@ def step_logger(args, out, inp, chart, problem, rows, vacuum, constraints, start
                    major_radius_m=float(h[index["major_radius"]]), b_axis_t=float(h[index["b_axis"]]),
                    beta=float(opt.volume_average_beta(state_x, runtime_x)),
                    coil_currents_a=np.asarray(chart.base_currents_at(jnp.asarray(x))).tolist(),
-                   **({"redl_mismatch": float(redl_h[0]),
+                   **({"redl_mismatch": float(redl_h[0])**2 if REDL_RMS else float(redl_h[0]),
                        "redl_max_row": float(np.max(np.abs(redl_h)))} if nredl else {}),
                    **({"redl_max_relative": model.bootstrap_residual(state_x, params_x)} if fold else {}),
                    coil_surface_distance_m=float(h[index["coil_surface_distance"]]),

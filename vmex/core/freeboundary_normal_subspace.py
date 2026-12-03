@@ -1,0 +1,320 @@
+"""Normal-subspace gauge for the three-term free boundary (``labelling="normal_subspace"``).
+
+The interface rows of :class:`~vmex.core.freeboundary_three_terms.ThreeTermsModel` leave the boundary's poloidal
+parametrization nearly free: about half of the Fourier boundary coordinates ``b`` (RBC, ZBS) slide points tangentially
+along the same surface.  Tangential arc-length regularization (``labelling="flat_arc"``) holds those directions with
+soft penalty rows.  The normal-subspace gauge removes them by subspace restriction instead: using the surface
+displacement metric (:func:`~vmex.core.freeboundary_three_terms._displacement_metrics`), the full boundary space is
+split into the representable tangential reparametrization subspace and its exact 3D-normal complement ``T``
+(``b = b_ref + T d``, linear in ``d``), with no artificial label rows, weights, or thresholds.  The model's
+``with_boundary`` becomes the composite map, so every Jacobian, pullback, and implicit gradient flows through the
+subspace parametrization by the chain rule.
+
+:class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem` freezes the reference surface at the
+seed's own free fit (or at a restart's saved boundary), and at every accepted optimization step moves it to the
+accepted fit (:func:`rebase`, where ``d = 0``) so the normal subspace tracks the evolving surface.  Because ``rebase``
+leaves the boundary unchanged, no values change and the next gradient only re-linearizes in the new basis without a
+redundant polish.  When an optimization deforms the surface far enough that the interface residual or poloidal speed
+ratio drifts, :func:`maybe_reset_gauge` briefly unlocks all Fourier boundary modes (zero label rows) to un-bunch the
+poloidal angle and then re-projects onto the normal subspace at the clean boundary.
+"""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+
+import jax.numpy as jnp
+
+
+def _label_speed_ratio(params, nfp: int) -> float:
+    """Largest over smallest ``|d(R, Z)/d theta|`` on the LCFS across 16 toroidal cuts (1 = equal arc length)."""
+    rbc, zbs = np.asarray(params.rbc, dtype=float), np.asarray(params.zbs, dtype=float)
+    mpol, ntor = rbc.shape[1], (rbc.shape[0] - 1) // 2
+    theta = 2.0 * np.pi * np.arange(64) / 64.0
+    phi = 2.0 * np.pi * np.arange(16) / (16.0 * max(int(nfp), 1))
+    m = np.arange(mpol)
+    n = np.arange(-ntor, ntor + 1) * int(nfp)
+    ang = m * theta[:, None, None] - n[:, None] * phi[:, None, None, None]
+    r_t = np.sum(-m * rbc * np.sin(ang), axis=(-2, -1))
+    z_t = np.sum(m * zbs * np.cos(ang), axis=(-2, -1))
+    spd = np.hypot(r_t, z_t)
+    return float(np.max(spd) / max(float(np.min(spd)), 1e-30))
+
+
+def normal_basis(inp, b_ref, max_mode):
+    """``(T, scale)``: the boundary-coordinate basis of the exact 3D-normal subspace at ``b_ref``, and its scales.
+
+    Solves the generalized eigenproblem ``A u = lambda B u`` of
+    :func:`~vmex.core.freeboundary_three_terms._displacement_metrics` and keeps the top ``nb - n_tang`` normal-shape
+    directions (e.g. 145 of 255 modes at 8 x 8), preserving all ``m = m_max`` normal combinations.  Columns of ``T``
+    are orthonormalized in the ESS-scaled boundary metric so ``scale`` is all ones.
+    """
+    from .freeboundary_three_terms import _displacement_metrics
+    from .optimize import _dof_modes, _ess_scale
+
+    ess = _ess_scale(inp, max_mode, 1.2, vary_major_radius=True)
+    b_arr = np.asarray(b_ref, dtype=float)
+    m_max = min(int(max_mode), int(inp.mpol) - 1)
+    n_max = min(int(max_mode), int(inp.ntor))
+    n_modes = len(_dof_modes(inp, max_mode))
+    n_tang = max(0, n_modes - (2 * n_max + 1)) if m_max >= 1 else 0
+    if bool(inp.lasym):
+        n_tang *= 2
+    nd = b_arr.size - n_tang
+    A, B = _displacement_metrics(inp, b_arr, max_mode)
+    L = np.linalg.cholesky(B)
+    Linv = np.linalg.inv(L)
+    _, V = np.linalg.eigh(Linv @ A @ Linv.T)
+    U_top = Linv.T @ V[:, -nd:]
+    Q, _ = np.linalg.qr(U_top / ess[:, None])
+    return ess[:, None] * Q, np.ones(nd, dtype=float)
+
+
+def gauge(model, b_ref):
+    """Give ``model`` normal-subspace coordinates about the reference boundary ``b_ref`` (full boundary coordinates).
+
+    The model's ``x0`` becomes ``d = 0`` (followed by any bootstrap-current coordinates), its ``x_scale`` the
+    subspace scales, and ``n_boundary`` the subspace dimension; ``model._normal_subspace`` holds the gauge state.
+    """
+    from .optimize import _ess_scale
+
+    if getattr(model, "_normal_subspace", None) is not None:
+        return model
+    nb = model.n_boundary
+    base_with_boundary = model.with_boundary
+    base_coordinates = model.coordinates
+    ess = _ess_scale(model.fixed, model.max_mode, 1.2, vary_major_radius=True)
+    rest0, rest_scale = model.x0[nb:], model.x_scale[nb:]
+    state = {}
+
+    def set_reference(b):
+        b = np.asarray(b, dtype=float)[:nb]
+        T, scale = normal_basis(model.fixed, b, model.max_mode)
+        Q = T / ess[:, None]
+        state.update(b_ref=b, T=T, Q=Q, Tj=jnp.asarray(T), bj=jnp.asarray(b))
+        model.n_boundary = nd = T.shape[1]
+        model.x_scale = np.r_[scale, rest_scale]
+        model.x0 = np.r_[np.zeros(nd), rest0]
+        model._last_linearize = model._linearization = model._radius = None  # in the old coordinates
+        return nd
+
+    def with_boundary(params, x):
+        x = jnp.asarray(x)
+        nd = state["T"].shape[1]
+        return base_with_boundary(params, jnp.concatenate([state["bj"] + state["Tj"] @ x[:nd], x[nd:]]))
+
+    def to_b(x):
+        """Map normal-subspace coordinates ``x`` back to full boundary coordinates."""
+        nd = state["T"].shape[1]
+        return state["b_ref"] + state["T"] @ np.asarray(x, dtype=float)[:nd]
+
+    def coordinates(inp):
+        nd, model.n_boundary = model.n_boundary, nb  # the base method slices the full boundary coordinates
+        try:
+            full = base_coordinates(inp)
+        finally:
+            model.n_boundary = nd
+        d = np.linalg.lstsq(state["T"] / ess[:, None], (full[:nb] - state["b_ref"]) / ess, rcond=None)[0]
+        return np.r_[d, full[nb:]]
+
+    set_reference(b_ref)
+    model.with_boundary = with_boundary
+    model.coordinates = coordinates
+    model._normal_subspace = dict(state=state, set_reference=set_reference, to_b=to_b, nb_full=nb,
+                                  base_with_boundary=base_with_boundary)
+    return model
+
+
+def gauge_at_start(model, start):
+    """Gauge ``model`` at a restart's saved boundary ``start`` (full coordinates), returning ``d = 0`` plus rest."""
+    nb = model.n_boundary
+    gauge(model, np.asarray(start, dtype=float)[:nb])
+    return np.r_[np.zeros(model.n_boundary), np.asarray(start, dtype=float)[nb:]]
+
+
+def _reset_solution(problem, key, sol, x_new, *, rebased=False, keep_curvature=False):
+    """Store ``sol`` in the new coordinates ``x_new`` and drop coordinate-dependent caches."""
+    sol["x"] = x_new
+    for k in ("J", "gradients", "radius"):
+        sol.pop(k, None)
+    if rebased:
+        sol["_rebased"] = True
+    else:
+        sol.pop("_rebased", None)
+    problem._anchor = {}
+    problem._cache = {key: sol}
+    problem._last_exact_jacobian = None
+    if not keep_curvature:
+        problem._curvature_memo = None  # in the old coordinates
+    problem._build_coordinates()
+
+
+def _rotate_curvature_memo(problem, Q_old, Q_new, max_leak=0.05):
+    """Rotate cached weak-subspace curvature ``(W, SW, GW)`` from ``Q_old`` into ``Q_new`` when the normal
+    subspace moved little (projection leak <= ``max_leak``); otherwise drop it so fresh probes are taken."""
+    memo = getattr(problem, "_curvature_memo", None)
+    if memo is None or Q_old is None or Q_new is None or Q_old.shape != Q_new.shape:
+        problem._curvature_memo = None
+        return False
+    W, SW, GW = memo
+    nd = Q_new.shape[1]
+    W_b = W[:nd]
+    R = Q_new.T @ Q_old
+    W_b_new = R @ W_b
+    norms = np.maximum(np.linalg.norm(W_b, axis=0), 1e-30)
+    leak = float(np.max(np.linalg.norm(Q_old @ W_b - Q_new @ W_b_new, axis=0) / norms))
+    if not np.isfinite(leak) or leak > max_leak:
+        problem._curvature_memo = None
+        return False
+    W_new = W.copy()
+    SW_new = SW.copy()
+    W_new[:nd] = W_b_new
+    SW_new[:nd] = R @ SW[:nd]
+    problem._curvature_memo = (W_new, SW_new, GW)
+    return True
+
+
+def gauge_at_fit(problem, x):
+    """Freeze the normal-subspace gauge at the seed fit of design ``x`` (solved and polished without labels)."""
+    model = problem.model
+    key = np.asarray(x, dtype=float).tobytes()
+    sol = problem._cache[key]
+    nb = model.n_boundary
+    full = np.asarray(sol["x"], dtype=float)
+    gauge(model, full[:nb])
+    _reset_solution(problem, key, sol, np.r_[np.zeros(model.n_boundary), full[nb:]], rebased=True)
+    problem._log(f"[normal_subspace] gauge frozen at the seed's free fit: {model.n_boundary} shape coordinates "
+                 f"(of {nb} boundary coordinates)")
+
+
+def rebase(problem, x):
+    """Move the reference of ``problem``'s gauged model to the accepted fit at ``x``, where ``d`` becomes 0.
+
+    The boundary itself is unchanged, so ``sol['_rebased'] = True`` lets the next gradient refresh the Jacobian in the
+    new basis directly without running a redundant second polish, and rotates the cached weak-subspace curvature into
+    the new basis when the subspace tilt is small (preserving ``curvature_every`` without sacrificing accuracy).
+    """
+    model = problem.model
+    ns = model._normal_subspace
+    key = np.asarray(x, dtype=float).tobytes()
+    sol = problem._cache[key]
+    Q_old = ns["state"].get("Q")
+    nd_old = ns["state"]["T"].shape[1]
+    rest = np.asarray(sol["x"], dtype=float)[nd_old:]
+    ns["set_reference"](ns["to_b"](sol["x"]))
+    kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"))
+    _reset_solution(problem, key, sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True, keep_curvature=kept)
+
+
+def maybe_reset_gauge(problem, x) -> bool:
+    """When residual or poloidal label speed ratio exceeds the method thresholds, unlock all Fourier boundary modes
+    (zero label rows) for one full-mode refit, then re-project onto the normal subspace at the clean boundary.
+
+    Returns ``True`` if the boundary was updated, ``False`` otherwise (reverting cleanly on any failure or lack of
+    improvement).
+    """
+    from .errors import TrialRejected, VmecError
+    from .freeboundary_three_terms_polish import cold_fit_in_rounds
+    from .optimize import _ess_scale
+
+    method = problem.method
+    max_res = method.gauge_reset_residual
+    max_lr = method.gauge_reset_label_ratio
+    if max_res is None and max_lr is None:
+        return False
+    model = problem.model
+    ns = getattr(model, "_normal_subspace", None)
+    if ns is None:
+        return False
+    last_step = getattr(problem, "_last_gauge_reset_step", -999999)
+    if problem.accepted_step <= 0 or (problem.accepted_step - last_step) < method.gauge_reset_cooldown:
+        return False
+
+    key = np.asarray(x, dtype=float).tobytes()
+    old_sol = problem._cache[key]
+    xj = jnp.asarray(x)
+    field = problem.field(xj)
+    res_old = model.boundary_residual(old_sol["state"], old_sol["params"], field)
+    err_old = max(res_old.normal, res_old.pressure, res_old.sheet_current)
+    lr_old = _label_speed_ratio(old_sol["params"], int(model.fixed.nfp))
+    if not ((max_res is not None and err_old > max_res) or (max_lr is not None and lr_old > max_lr)):
+        return False
+
+    t0 = time.time()
+    problem._last_gauge_reset_step = problem.accepted_step
+    problem._log(f"[normal_subspace] gauge reset at step {problem.accepted_step}: "
+                 f"max_err={err_old:.2e}, label_ratio={lr_old:.2f}")
+
+    params = problem._params_at(xj)
+    saved = (model.with_boundary, model.coordinates, model.n_boundary,
+             model.x_scale.copy(), model.x0.copy(), model._normal_subspace)
+    nd_old = ns["state"]["T"].shape[1]
+    nb_full = ns["nb_full"]
+    b_full = ns["to_b"](old_sol["x"])
+    rest = np.asarray(old_sol["x"], dtype=float)[nd_old:]
+    x_full = np.r_[b_full, rest]
+    ess_full = _ess_scale(model.fixed, model.max_mode, 1.2, vary_major_radius=True)
+    rest_scale = saved[3][nd_old:]
+
+    fit = None
+    try:
+        model.with_boundary = ns["base_with_boundary"]
+        model.n_boundary = nb_full
+        model.x_scale = np.r_[ess_full, rest_scale]
+        model.x0 = x_full.copy()
+        model._normal_subspace = None
+        model._last_linearize = model._linearization = model._radius = None
+        fit = cold_fit_in_rounds(model, params, field, x0=x_full, ftol=1e-4, jacobian_ftol=1e-2,
+                                 max_nfev=40, rounds=8, log=problem._log)
+    except (VmecError, RuntimeError) as exc:
+        problem._log(f"[normal_subspace] full-mode gauge reset failed: {exc}")
+        fit = None
+    finally:
+        (model.with_boundary, model.coordinates, model.n_boundary,
+         model.x_scale, model.x0, model._normal_subspace) = saved
+        model._last_linearize = model._linearization = model._radius = None
+
+    if fit is None or not problem._fits(fit, field):
+        problem._log("[normal_subspace] kept existing fit (gauge reset rejected)")
+        return False
+
+    st_new, mk_new, prm_new = fit["aux"]
+    res_new = model.boundary_residual(st_new, prm_new, field)
+    err_new = max(res_new.normal, res_new.pressure, res_new.sheet_current)
+    lr_new = _label_speed_ratio(prm_new, int(model.fixed.nfp))
+    if err_new >= 0.95 * err_old and lr_new >= 0.95 * lr_old:
+        problem._log(f"[normal_subspace] gauge reset gave no improvement "
+                     f"(err {err_old:.2e}->{err_new:.2e}, lr {lr_old:.2f}->{lr_new:.2f}); kept")
+        return False
+
+    b_new_full = np.asarray(fit["x"], dtype=float)[:nb_full]
+    rest_new = np.asarray(fit["x"], dtype=float)[nb_full:]
+    ns["set_reference"](b_new_full)
+    x_new = np.r_[np.zeros(model.n_boundary), rest_new]
+    new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new,
+                   rows=np.asarray(model._rows(st_new, prm_new, field)),
+                   values=np.asarray(problem._rows(st_new, prm_new, xj)))
+    _reset_solution(problem, key, new_sol, x_new, rebased=True)
+    problem.stats["boundary_evaluations"] += int(fit.get("nfev", 0))
+    problem._count("gauge_resets")
+
+    try:
+        problem._fit_jacobian(x, new_sol)
+        ok = bool(np.all(np.isfinite(np.asarray(new_sol["values"], dtype=float))))
+    except (VmecError, RuntimeError, TrialRejected) as exc:
+        problem._log(f"[normal_subspace] linearization after gauge reset failed: {exc}")
+        ok = False
+
+    if not ok:
+        ns["set_reference"](b_full)
+        _reset_solution(problem, key, old_sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True)
+        problem._log("[normal_subspace] reverted gauge reset cleanly")
+        return False
+
+    problem._log(f"[normal_subspace] gauge reset step {problem.accepted_step}: "
+                 f"B.n/p/K {res_old.normal:.2e}/{res_old.pressure:.2e}/{res_old.sheet_current:.2e} -> "
+                 f"{res_new.normal:.2e}/{res_new.pressure:.2e}/{res_new.sheet_current:.2e}, "
+                 f"label_ratio {lr_old:.2f}->{lr_new:.2f}, {time.time() - t0:.1f} s")
+    return True

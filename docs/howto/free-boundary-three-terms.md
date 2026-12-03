@@ -23,8 +23,8 @@ The interface conditions leave the boundary's poloidal labelling free;
 `labelling` fixes it: `"flat_arc"` (the default: the tangential hold, below),
 `"equal_arc"` (equal arc length on every toroidal cut of the current surface,
 weight `1e-3`), `"anchored"` (the tangential offset from the initial boundary,
-weight `1e-2`) or, in the single stage, `"hard"` (normal-displacement unknowns
-only). Use a fixed singular quadrature `(4 nfp N, 2 N)` for an `N x N`
+weight `1e-2`) or, in the single stage, `"normal_subspace"` (alias `"hard"`:
+exact 3D-normal subspace unknowns only). Use a fixed singular quadrature `(4 nfp N, 2 N)` for an `N x N`
 interface grid. The edge pressure must vanish.
 `vj.solve_free_boundary_three_terms` is one solve, with `previous=` to continue
 after a coil change, and `vj.ThreeTermsFreeBoundaryProblem` is the
@@ -79,10 +79,11 @@ directions they hold.
   Without the normal-share cutoff, rows on every weak direction (the shape
   directions too) held the fit off the free boundary: on an X-point design B.n
   fell from 5.1e-4 to 2.7e-4 once they were removed.
-- `label_weight=0` gives the fit without rows. `labelling="hard"` is the exact
-  alternative: the boundary is a reference surface displaced along its normal,
-  the reference moved to the fit at every accepted point
-  (`vmex.core.freeboundary_hard_label`).
+- `label_weight=0` gives the fit without rows. `labelling="normal_subspace"`
+  (alias `"hard"`) is the exact gauge alternative: the boundary varies only in
+  the exact 3D-normal complement of the tangential reparametrization modes,
+  with the reference moved to the fit at every accepted point and periodic
+  full-mode gauge resets (`vmex.core.freeboundary_normal_subspace`).
 - For a single solve the weight changes little. W7-X in its 50 non-planar coils
   at 5.4 % beta, 10 x 10 modes: B.n/|B| rms 1.05e-3 and iota 0.842 / 0.855 /
   0.936 (axis / mid / edge) with no label rows, and with `flat_arc` at weight

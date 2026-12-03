@@ -82,11 +82,11 @@ def test_trust_region_shaping_and_constraint_model():
     assert trust.box(near) == pytest.approx(0.04 + (3.0 - 0.04) * 0.5)
     # predicted row value -0.05 + 0.01 = -0.04; actual -0.3: 0.26 beyond the model
     assert trust.model_violated([0.0, 0.01], [1.0, -0.3], np.zeros(2), np.ones(2), near) is not None
-    relative = TrustRegion(ThreeTermsMethod(merit=0.1, merit_relative=True))
+    relative = TrustRegion(ThreeTermsMethod(merit=0.1, merit_relative=True, shaping=None))
     relative.record_bounds([0.0], [np.inf], [0.01])
     # scale 0.01, noise 0.5: allowed 0.05 relative to the noise, so an excess of 0.03 passes
     assert relative.model_violated([0.0, 0.01], [1.0, -0.08], np.zeros(2), np.ones(2), near) is None
-    strict = TrustRegion(ThreeTermsMethod(merit=0.1, merit_relative=False))
+    strict = TrustRegion(ThreeTermsMethod(merit=0.1, merit_relative=False, shaping=None))
     strict.record_bounds([0.0], [np.inf], [0.01])
     assert strict.model_violated([0.0, 0.01], [1.0, -0.08], np.zeros(2), np.ones(2), near) is not None
 
@@ -178,14 +178,16 @@ def test_accepting_a_rejected_candidate_is_a_rejected_trial():
 
 @needs_vc
 @pytest.mark.full
-def test_hard_labelling_rebase_keeps_the_values_and_gradient_matches():
-    """The hard labelling: normal-displacement unknowns about the seed's own fit (about half of the boundary
-    coordinates), a gradient that matches re-solved differences, and a rebase at an accepted point that moves
-    neither the boundary nor any value."""
-    problem = _problem(config=vj.ThreeTermsConfig(labelling="hard", **SMALL),
-                       method=ThreeTermsMethod(trust_region=False), boundary_ftol=1e-8)
+def test_normal_subspace_rebase_keeps_the_values_and_gradient_matches():
+    """The normal-subspace gauge: exact 3D-normal displacement unknowns about the seed's own fit, a gradient that
+    matches re-solved differences, and a rebase at an accepted point that moves neither the boundary nor any value."""
+    problem = _problem(config=vj.ThreeTermsConfig(labelling="normal_subspace", **SMALL),
+                       method=ThreeTermsMethod(trust_region=False, gauge_reset_residual=None,
+                                               gauge_reset_label_ratio=None),
+                       boundary_ftol=1e-8)
     model = problem.model
-    assert model.hard_labelling and model._hard is not None and model.n_boundary < model._hard["nb_full"]
+    assert model.normal_subspace and model._normal_subspace is not None
+    assert model.n_boundary < model._normal_subspace["nb_full"]
     x0 = problem.x0
     _, grad = problem.value_and_grad(x0)
     h = 2e-3
@@ -193,13 +195,15 @@ def test_hard_labelling_rebase_keeps_the_values_and_gradient_matches():
     np.testing.assert_allclose(grad, fd, rtol=5e-3)
     x = x0 + h
     values = np.r_[problem.fun(x), problem.constraint_values(x)]
-    boundary = model._hard["to_b"](problem._cache[x.tobytes()]["x"])
+    boundary = model._normal_subspace["to_b"](problem._cache[x.tobytes()]["x"])
     problem.accept_x(x)
     sol = problem._cache[x.tobytes()]
     np.testing.assert_allclose(sol["x"][:model.n_boundary], 0.0, atol=0.0)  # the reference is the accepted fit
-    np.testing.assert_allclose(model._hard["to_b"](sol["x"]), boundary, rtol=1e-14, atol=1e-14)
-    problem.value_and_grad(x)  # re-linearized (and re-polished) in the new coordinates
+    np.testing.assert_allclose(model._normal_subspace["to_b"](sol["x"]), boundary, rtol=1e-14, atol=1e-14)
+    _, grad_after = problem.value_and_grad(x)  # re-linearized directly in the new coordinates (rotated curvature)
     np.testing.assert_allclose(np.r_[problem.fun(x), problem.constraint_values(x)], values, rtol=1e-8)
+    fd_after = (problem.fun(x + h) - problem.fun(x - h)) / (2 * h)
+    np.testing.assert_allclose(grad_after, fd_after, rtol=5e-3)
     problem.close()
 
 

@@ -138,6 +138,16 @@ def test_explicit_cpu_returns_a_cpu_device():
     assert resolved is not None and resolved.platform == "cpu"
 
 
+def test_named_devices_are_this_process_devices(monkeypatch):
+    # Under jax.distributed, jax.devices() lists every process's devices and its
+    # first entry belongs to process 0; other ranks must get one of their own.
+    monkeypatch.setattr(jax, "devices", lambda *_: pytest.fail("global device list"))
+    cpu = jax.local_devices(backend="cpu")[0]
+    assert dev.resolve_device("cpu") == cpu
+    assert dev.resolve_mirror_device("cpu") == cpu
+    assert dev._placement_device(dev.AUTO, _res(ns=11, mpol=6, ntor=0)) == jax.local_devices()[0]
+
+
 def test_explicit_jax_device_is_returned_unchanged():
     cpu0 = jax.devices("cpu")[0]
     assert dev.resolve_device(cpu0, _res(ns=11, mpol=6, ntor=0)) is cpu0
@@ -632,7 +642,7 @@ def test_free_boundary_auto_takes_the_gpu_only_when_large(
     from vmex.core import implicit as im
 
     base = im.make_config(VmecInput.from_file(DATA / "input.solovev"), multigrid=True)
-    monkeypatch.setattr(fbi.jax, "devices", lambda _: ["gpu"])
+    monkeypatch.setattr(fbi.jax, "local_devices", lambda **_: ["gpu"])
     monkeypatch.setattr(fbi, "resolve_implicit_device", lambda *_: "cpu")
     monkeypatch.setattr(fbi, "recommended_device", lambda _: recommended)
     monkeypatch.setattr(fbi.jax, "default_backend", lambda: backend)
@@ -655,7 +665,7 @@ def test_free_boundary_auto_gpu_is_for_eager_calls_and_falls_back(monkeypatch):
     from vmex.core import freeboundary_implicit as fbi
 
     gpu = type("Gpu", (), {"concrete": None})()
-    cfg = type("Auto", (), {"concrete": gpu})()
+    cfg = type("Auto", (), {"concrete": gpu, "implicit": SimpleNamespace(device=None)})()
     seen = []
 
     def solve(p, f, c):
@@ -679,6 +689,28 @@ def test_free_boundary_auto_gpu_is_for_eager_calls_and_falls_back(monkeypatch):
     with pytest.warns(RuntimeWarning, match="GPU memory"):
         assert placed(1.0, "RESOURCE_EXHAUSTED", cfg) == 2.0
     assert placed(1.0, None, cfg) == 2.0 and seen[4:] == [gpu, cfg, cfg]
+
+
+def test_free_boundary_auto_gpu_returns_results_on_the_config_device():
+    """An eager solve on the GPU sibling hands its state back on ``cfg.implicit.device``.
+
+    Objectives pair that state with ``runtime_from_params(params, cfg.implicit)``;
+    left on the sibling's device, their first jitted call raised "incompatible
+    devices" (without a GPU, a second host device stands in for it).
+    """
+    from vmex.core import freeboundary_implicit as fbi
+
+    home, *others = jax.devices("cpu")
+    gpu = ([d for d in jax.devices() if d.platform == "gpu"] or others or [None])[0]
+    if gpu is None:
+        pytest.skip("needs a GPU or two host devices (--xla_force_host_platform_device_count=2)")
+    sibling = type("Gpu", (), {"concrete": None, "implicit": SimpleNamespace(device=gpu)})()
+    cfg = type("Auto", (), {"concrete": sibling, "implicit": SimpleNamespace(device=home)})()
+    placed = fbi._auto_placed(lambda p, _f, c: jax.device_put(2.0 * p, c.implicit.device))
+    runtime = jax.device_put(jnp.ones(()), home)
+    value, grad = jax.value_and_grad(
+        lambda p: jax.jit(jnp.multiply)(placed(p, None, cfg), runtime))(jnp.ones(()))
+    assert value == 2.0 and grad == 2.0
 
 
 @pytest.mark.parametrize("error", ["RESOURCE_EXHAUSTED: Out of memory", "INVALID_ARGUMENT"])
@@ -771,3 +803,16 @@ def test_free_boundary_backward_traces_like_the_forward_solve(monkeypatch):
         fbi._solve_bwd(cfg, saved, state_bar)
     assert seen["mesh"] == forward
     assert seen["committed"]
+
+
+def test_block_jacobian_stays_on_the_gpu_backend(monkeypatch):
+    """``block_jacobian`` keeps "auto" on a GPU backend; every other case is unchanged."""
+    res = _res(ns=35, mpol=6, ntor=6, nfp=4)
+    gpu, cpu = object(), object()
+    monkeypatch.setattr(dev, "_user_selected_placement", lambda: False)
+    for name in ("devices", "local_devices"):  # either listing: one process sees the same devices in both
+        monkeypatch.setattr(dev.jax, name, lambda kind=None, backend=None: [gpu if "gpu" in (kind, backend) else cpu])
+    for backend, want, want_block in (("gpu", cpu, gpu), ("cpu", None, None)):
+        monkeypatch.setattr(dev.jax, "default_backend", lambda b=backend: b)
+        assert dev.resolve_implicit_device(dev.AUTO, res) is want
+        assert dev.resolve_implicit_device(dev.AUTO, res, block_jacobian=True) is want_block

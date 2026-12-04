@@ -2406,7 +2406,7 @@ def _host_call(cfg: ImplicitConfig, host: Callable, result_shape, *args):
             "host solve compiles; solve once outside jit first, or use device='cpu' or 'auto'.")
     if traced or not on_accelerator:
         return jax.pure_callback(host, result_shape, *args, sharding=_callback_sharding(cfg))
-    cpu = jax.devices("cpu")[0]
+    cpu = jax.local_devices(backend="cpu")[0]
     with jax.default_device(cpu):
         return _device_pin(cfg, jax.pure_callback(host, result_shape, *jax.device_put(args, cpu)))
 
@@ -3138,10 +3138,9 @@ def _raw_block_system(
             for name in _STATE_FIELDS
         })
 
-    def operator(tangent):
-        return jax.jvp(
-            lambda z: residual(z, params), (z_star,), (tangent,)
-        )[1]
+    # Linearized once: every probe, matvec and residual check of this system then
+    # applies the stored linear map instead of retracing and recomputing F.
+    operator = jax.linearize(lambda z: residual(z, params), z_star)[1]
 
     # Linearized where it is applied: only the transposed solves use it, and building
     # it for every system traced a full extra residual linearization (seconds).
@@ -4180,7 +4179,7 @@ def run(
     cfg_device = dev
     if dev is not None and dev.platform != "cpu":
         active = jax.config.jax_default_device
-        active = active if active is not None else jax.devices()[0]
+        active = active if active is not None else jax.local_devices()[0]
         if dev != active:
             raise ValueError(
                 f"{dev} is not JAX's active/default device; wrap parameter "

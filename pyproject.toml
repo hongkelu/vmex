@@ -75,14 +75,15 @@ optimizers = [
 # Effective ripple through the independently validated NEO_JAX backend. It is
 # optional so the equilibrium solver and default installation remain slim.
 # 1.1.1 supplies rational-surface validity diagnostics for optimization screens;
-# 1.2.0 adds the differentiable bounce-integral effective ripple (neo_jax.effective_ripple_3_2).
+# 1.2.0 adds the differentiable bounce-integral effective ripple (neo_jax.effective_ripple_3_2);
+# 1.3.0 sizes the fast-ion well slots to the field (neo_jax.size_budget).
 neoclassical = [
-  "neo-jax>=1.2.0",
+  "neo-jax>=1.3.0",
   "dkx>=2.14.0",
 ]
 # Virtual-casing fields and adjoints with traced geometry isolated from host caches.
 freeb = [
-    "virtual-casing-jax>=0.0.17",
+    "virtual-casing-jax>=0.0.18",
 ]
 #
 # Gyrokinetic turbulence-proxy objectives (``vmex.core.turbulence``) via GKX,
@@ -165,7 +166,7 @@ markers = [
 # Coverage files from different runners (Linux and macOS paths) combine only
 # when the recorded paths are relative to the repository root.
 relative_files = true
-# virtual_casing.py requires the optional virtual-casing-jax >= 0.0.17
+# virtual_casing.py requires the optional virtual-casing-jax >= 0.0.18
 # extra (see [project.optional-dependencies]). Its FD-validated gradient
 # tests are importorskip-gated and skip in the dependency-minimal core CI,
 # so the module is excluded from the core >=95% coverage gate. It is

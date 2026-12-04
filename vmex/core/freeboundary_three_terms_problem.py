@@ -142,8 +142,8 @@ class ThreeTermsMethod:
     shaping: tuple[float, float] | None = (0.1, 3.0)
     merit: float = 0.1
     merit_relative: bool = True
-    gauge_reset_residual: float | None = 5e-4
-    gauge_reset_label_ratio: float | None = 1.8
+    gauge_reset_residual: float | None = None
+    gauge_reset_label_ratio: float | None = None
     gauge_reset_cooldown: int = 5
     verbose: bool = False
 
@@ -570,9 +570,10 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         state's."""
         if "J" in sol:
             return sol["J"]
-        if sol.pop("_rebased", False):
-            # After rebase/gauge_at_fit/reset_gauge the boundary itself did not move; only the normal-subspace basis
-            # changed, so refresh the exact Jacobian directly without running a redundant second polish.
+        if sol.get("_rebased", False):
+            # After rebase/gauge_at_fit the boundary itself did not move; only the normal-subspace basis changed, so
+            # refresh the exact Jacobian directly without running a redundant second polish.  The flag stays until
+            # the linearization succeeded: a failed one must not leave the accepted fit to a polish that moves it.
             xj = jnp.asarray(x)
             field = self.field(xj)
             extra = self._plasma_directions(sol["params"], xj) if self._plasma.size else None
@@ -580,10 +581,13 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                 J, _, _, aux = self.model.linearize(sol["x"], sol["aux"], field, extra=extra)
             except RuntimeError as error:
                 raise TrialRejected(str(error)) from error
+            sol.pop("_rebased", None)
             state, mask, params = aux
             sol.update(aux=aux, state=state, mask=mask, params=params,
                        rows=np.asarray(self.model._rows(state, params, field)),
                        values=np.asarray(self._rows(state, params, xj)), J=J)
+            sol.setdefault("radius", self.model._radius)
+            self._last_exact_jacobian = np.asarray(J)  # the next trials' polish preconditioner, in the new basis
             self.stats["linearizations"] += 1
             return J
         if self.method.polish == "hybrid":
@@ -709,7 +713,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         """Promote an evaluated point after the optimizer accepts it and drop the other trials.
 
         The trust region is updated from the step.  With label rows they are set again at its fit, where they vanish;
-        with the hard labelling its reference moves to the fit: no value of the point changes.  A candidate whose
+        with the normal-subspace gauge its reference moves to the fit: no value of the point changes.  A candidate whose
         trial was rejected (SLSQP can ask for the gradient at one) raises
         :class:`~vmex.core.errors.TrialRejected`, which ends that SLSQP run; :func:`vmex.core.optimize.minimize`
         restarts it from the accepted point."""

@@ -27,9 +27,23 @@ import numpy as np
 
 import jax.numpy as jnp
 
+#: ``True`` restores the earlier fixed count of kept directions (``nb - n_tang``) instead of the normal-share cut
+#: (the model's ``label_normal_share``); for comparisons only.
+FIXED_COUNT = False
+
+
+def _cut_message(ns):
+    cut = ns["state"].get("cut") or {}
+    if not cut:
+        return ""
+    last = cut.get("last_dropped")
+    return (f"{cut['kept']} kept, {cut['dropped']} dropped (normal share: last dropped "
+            f"{'-' if last is None else f'{last:.3f}'}, first kept {cut['first_kept']:.3f})")
+
 
 def _label_speed_ratio(params, nfp: int) -> float:
-    """Largest over smallest ``|d(R, Z)/d theta|`` on the LCFS across 16 toroidal cuts (1 = equal arc length)."""
+    """Largest, over 16 toroidal cuts, of the cut's largest over smallest ``|d(R, Z)/d theta|`` on the LCFS (1 = equal
+    arc length on every cut)."""
     rbc, zbs = np.asarray(params.rbc, dtype=float), np.asarray(params.zbs, dtype=float)
     mpol, ntor = rbc.shape[1], (rbc.shape[0] - 1) // 2
     theta = 2.0 * np.pi * np.arange(64) / 64.0
@@ -39,34 +53,46 @@ def _label_speed_ratio(params, nfp: int) -> float:
     ang = m * theta[:, None, None] - n[:, None] * phi[:, None, None, None]
     r_t = np.sum(-m * rbc * np.sin(ang), axis=(-2, -1))
     z_t = np.sum(m * zbs * np.cos(ang), axis=(-2, -1))
-    spd = np.hypot(r_t, z_t)
-    return float(np.max(spd) / max(float(np.min(spd)), 1e-30))
+    spd = np.hypot(r_t, z_t)  # (phi, theta)
+    per_cut = np.max(spd, axis=1) / np.maximum(np.min(spd, axis=1), 1e-30)
+    return float(np.max(per_cut))  # on each toroidal cut: cuts of different perimeter are not compared
 
 
-def normal_basis(inp, b_ref, max_mode):
-    """``(T, scale)``: the boundary-coordinate basis of the exact 3D-normal subspace at ``b_ref``, and its scales.
+def normal_basis(inp, b_ref, max_mode, share=None, info=None):
+    """``(T, scale)``: the boundary-coordinate basis of the normal (shape) subspace at ``b_ref``, and its scales.
 
     Solves the generalized eigenproblem ``A u = lambda B u`` of
-    :func:`~vmex.core.freeboundary_three_terms._displacement_metrics` and keeps the top ``nb - n_tang`` normal-shape
-    directions (e.g. 145 of 255 modes at 8 x 8), preserving all ``m = m_max`` normal combinations.  Columns of ``T``
-    are orthonormalized in the ESS-scaled boundary metric so ``scale`` is all ones.
+    :func:`~vmex.core.freeboundary_three_terms._displacement_metrics`, whose eigenvalue is a direction's squared
+    normal share (RMS normal over RMS displacement of the surface).  With ``share`` (the model's
+    ``label_normal_share``, default 0.1) it keeps every direction of normal share at least ``share``: only
+    relabellings are removed, every shape direction stays, and the count follows the surface.  Without it, the
+    earlier fixed count ``nb - n_tang`` (145 of 255 at 8 x 8); on a converged QA state at 8 x 8 that count dropped 21
+    directions of normal share 0.1-0.37, real shape changes, and held about twice the boundary error of a fit in every
+    mode.  Columns of ``T`` are orthonormalized in the ESS-scaled boundary metric so ``scale`` is all ones.  ``info``
+    (a dict), when given, receives the cut: ``kept``, ``dropped``, ``last_dropped`` and ``first_kept`` normal shares.
     """
     from .freeboundary_three_terms import _displacement_metrics
     from .optimize import _dof_modes, _ess_scale
 
     ess = _ess_scale(inp, max_mode, 1.2, vary_major_radius=True)
     b_arr = np.asarray(b_ref, dtype=float)
-    m_max = min(int(max_mode), int(inp.mpol) - 1)
-    n_max = min(int(max_mode), int(inp.ntor))
-    n_modes = len(_dof_modes(inp, max_mode))
-    n_tang = max(0, n_modes - (2 * n_max + 1)) if m_max >= 1 else 0
-    if bool(inp.lasym):
-        n_tang *= 2
-    nd = b_arr.size - n_tang
     A, B = _displacement_metrics(inp, b_arr, max_mode)
     L = np.linalg.cholesky(B)
     Linv = np.linalg.inv(L)
-    _, V = np.linalg.eigh(Linv @ A @ Linv.T)
+    lam, V = np.linalg.eigh(Linv @ A @ Linv.T)  # ascending squared normal share
+    shares = np.sqrt(np.clip(lam, 0.0, None))
+    if share is None:
+        m_max = min(int(max_mode), int(inp.mpol) - 1)
+        n_max = min(int(max_mode), int(inp.ntor))
+        n_tang = max(0, len(_dof_modes(inp, max_mode)) - (2 * n_max + 1)) if m_max >= 1 else 0
+        nd = b_arr.size - n_tang
+    else:
+        nd = int(np.sum(shares >= float(share)))
+    nd = max(1, min(nd, b_arr.size))
+    if info is not None:
+        cut = b_arr.size - nd
+        info.update(kept=nd, dropped=cut, last_dropped=float(shares[cut - 1]) if cut else None,
+                    first_kept=float(shares[cut]))
     U_top = Linv.T @ V[:, -nd:]
     Q, _ = np.linalg.qr(U_top / ess[:, None])
     return ess[:, None] * Q, np.ones(nd, dtype=float)
@@ -91,7 +117,10 @@ def gauge(model, b_ref):
 
     def set_reference(b):
         b = np.asarray(b, dtype=float)[:nb]
-        T, scale = normal_basis(model.fixed, b, model.max_mode)
+        cut = {}
+        share = None if FIXED_COUNT else getattr(model, "label_normal_share", None)
+        T, scale = normal_basis(model.fixed, b, model.max_mode, share=share, info=cut)
+        state["cut"] = cut
         Q = T / ess[:, None]
         state.update(b_ref=b, T=T, Q=Q, Tj=jnp.asarray(T), bj=jnp.asarray(b))
         model.n_boundary = nd = T.shape[1]
@@ -137,7 +166,7 @@ def gauge_at_start(model, start):
 def _reset_solution(problem, key, sol, x_new, *, rebased=False, keep_curvature=False):
     """Store ``sol`` in the new coordinates ``x_new`` and drop coordinate-dependent caches."""
     sol["x"] = x_new
-    for k in ("J", "gradients", "radius"):
+    for k in ("J", "gradients"):  # the radius stays: the new basis is orthonormal in the same ESS-scaled metric
         sol.pop(k, None)
     if rebased:
         sol["_rebased"] = True
@@ -186,7 +215,7 @@ def gauge_at_fit(problem, x):
     gauge(model, full[:nb])
     _reset_solution(problem, key, sol, np.r_[np.zeros(model.n_boundary), full[nb:]], rebased=True)
     problem._log(f"[normal_subspace] gauge frozen at the seed's free fit: {model.n_boundary} shape coordinates "
-                 f"(of {nb} boundary coordinates)")
+                 f"(of {nb} boundary coordinates); {_cut_message(model._normal_subspace)}")
 
 
 def rebase(problem, x):
@@ -203,9 +232,17 @@ def rebase(problem, x):
     Q_old = ns["state"].get("Q")
     nd_old = ns["state"]["T"].shape[1]
     rest = np.asarray(sol["x"], dtype=float)[nd_old:]
-    ns["set_reference"](ns["to_b"](sol["x"]))
+    try:
+        ns["set_reference"](ns["to_b"](sol["x"]))
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
+        # set_reference changes nothing before its basis exists, so the old reference and coordinates stand
+        problem._log(f"[normal_subspace] rebase skipped, the old reference kept: {error}")
+        return
     kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"))
     _reset_solution(problem, key, sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True, keep_curvature=kept)
+    if model.n_boundary != nd_old:
+        problem._log(f"[normal_subspace] rebase: shape coordinates {nd_old} -> {model.n_boundary}; "
+                     f"{_cut_message(ns)}")
 
 
 def maybe_reset_gauge(problem, x) -> bool:
@@ -213,7 +250,10 @@ def maybe_reset_gauge(problem, x) -> bool:
     (zero label rows) for one full-mode refit, then re-project onto the normal subspace at the clean boundary.
 
     Returns ``True`` if the boundary was updated, ``False`` otherwise (reverting cleanly on any failure or lack of
-    improvement).
+    improvement).  A reset is kept only if the interface error falls by 5 % and B.n does not rise, and the accepted
+    point is then polished in the new basis before its gradient.  Off by default (``ThreeTermsMethod``'s
+    ``gauge_reset_residual`` and ``gauge_reset_label_ratio`` None): with the normal-share cut no shape direction is
+    held, and on a converged QA run (8 x 8, 200 steps) about 40 resets at the earlier thresholds improved nothing.
     """
     from .errors import TrialRejected, VmecError
     from .freeboundary_three_terms_polish import cold_fit_in_rounds
@@ -268,7 +308,7 @@ def maybe_reset_gauge(problem, x) -> bool:
         model._last_linearize = model._linearization = model._radius = None
         fit = cold_fit_in_rounds(model, params, field, x0=x_full, ftol=1e-4, jacobian_ftol=1e-2,
                                  max_nfev=40, rounds=8, log=problem._log)
-    except (VmecError, RuntimeError) as exc:
+    except (VmecError, RuntimeError, np.linalg.LinAlgError, ValueError) as exc:
         problem._log(f"[normal_subspace] full-mode gauge reset failed: {exc}")
         fit = None
     finally:
@@ -284,7 +324,7 @@ def maybe_reset_gauge(problem, x) -> bool:
     res_new = model.boundary_residual(st_new, prm_new, field)
     err_new = max(res_new.normal, res_new.pressure, res_new.sheet_current)
     lr_new = _label_speed_ratio(prm_new, int(model.fixed.nfp))
-    if err_new >= 0.95 * err_old and lr_new >= 0.95 * lr_old:
+    if not (err_new < 0.95 * err_old and res_new.normal <= res_old.normal):  # B.n must never get worse
         problem._log(f"[normal_subspace] gauge reset gave no improvement "
                      f"(err {err_old:.2e}->{err_new:.2e}, lr {lr_old:.2f}->{lr_new:.2f}); kept")
         return False
@@ -296,9 +336,10 @@ def maybe_reset_gauge(problem, x) -> bool:
     new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new,
                    rows=np.asarray(model._rows(st_new, prm_new, field)),
                    values=np.asarray(problem._rows(st_new, prm_new, xj)))
-    _reset_solution(problem, key, new_sol, x_new, rebased=True)
+    # not rebased: the cold fit stops at its own tolerance, so the accepted point is polished (method.polish) in the
+    # new basis before its gradient, as every trial is
+    _reset_solution(problem, key, new_sol, x_new, rebased=False)
     problem.stats["boundary_evaluations"] += int(fit.get("nfev", 0))
-    problem._count("gauge_resets")
 
     try:
         problem._fit_jacobian(x, new_sol)
@@ -313,6 +354,7 @@ def maybe_reset_gauge(problem, x) -> bool:
         problem._log("[normal_subspace] reverted gauge reset cleanly")
         return False
 
+    problem._count("gauge_resets")
     problem._log(f"[normal_subspace] gauge reset step {problem.accepted_step}: "
                  f"B.n/p/K {res_old.normal:.2e}/{res_old.pressure:.2e}/{res_old.sheet_current:.2e} -> "
                  f"{res_new.normal:.2e}/{res_new.pressure:.2e}/{res_new.sheet_current:.2e}, "

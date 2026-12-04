@@ -353,7 +353,7 @@ RECORDED_PARAMETERS = (  # run.json: the settings of the run (restart_input read
     "COIL_FIT", "COIL_POINT_ROWS", "SAVE_EVERY", "MAX_ITERATIONS", "VC_GRID", "CHUNK", "SOLVE_FTOL",
     "BOUNDARY_FTOL", "BOUNDARY_MAX_RESIDUAL", "DESIGN_STEP_SCALE", "IOTA_FLOOR", "IOTA_CEILING",
     "VACUUM_IOTA_FLOOR", "ASPECT_RANGE", "CURRENT_IOTA_WEIGHT", "MERCIER_FLOOR", "MERCIER_MARGIN", "CURRENT_KNOTS",
-    "COILS_FILE", "LENGTH_LIMIT", "CURVATURE_LIMIT", "MSC_LIMIT")
+    "COILS_FILE", "LENGTH_LIMIT", "CURVATURE_LIMIT", "MSC_LIMIT", "REDL_TOLERANCE", "REDL_RMS")
 
 
 # ---- seeds, targets and restarts -------------------------------------------------------------------------------------
@@ -833,9 +833,13 @@ def parse_args(argv=None):
         global REDL_RMS
         REDL_RMS = True
     if args.current_knots is not None:
+        if args.restart is not None or args.seed_run is not None:  # the saved deck's knots are used, not these
+            parser.error("--current-knots sets a fresh seed's current; a --restart or --seed-run keeps its deck's")
         global CURRENT_KNOTS
         CURRENT_KNOTS = args.current_knots
     if args.bootstrap_in_solve:
+        if FIXED_CURRENT or not BOOTSTRAP:  # the module-level guard ran before the arguments were parsed
+            parser.error(f"--bootstrap-in-solve needs a bootstrap case without FIXED_CURRENT ({COIL_CASE})")
         global BOOTSTRAP_IN_SOLVE, CURRENT_CONSTRAINT
         BOOTSTRAP_IN_SOLVE, CURRENT_CONSTRAINT = True, False
     if args.boundary_ftol is not None:

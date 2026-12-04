@@ -1047,3 +1047,20 @@ def test_bootstrap_finite_nu_residual_weights_rows_and_lazy_export(monkeypatch):
     out = term.compute_state(None, None)
     np.testing.assert_allclose(out["residuals1d"], np.sqrt([0.25, 0.75]) * np.asarray(out["spread"]))
     np.testing.assert_allclose(out["total"], np.sum(np.asarray(out["residuals1d"]) ** 2))
+
+
+def test_interpolant_extremum_is_continuous_across_equal_grid_extrema():
+    """Two equal |B| peaks between grid points (round-off picks the grid argmax): the refined extremum is the
+    interpolant's own, the same whichever peak argmax starts from, and continuous in a perturbation."""
+    nt, nz, a = 16, 12, 0.1
+    t = 2 * np.pi * np.arange(nt) / nt
+    z = 2 * np.pi * np.arange(nz) / nz
+    T, Z = np.meshgrid(t, z, indexing="ij")
+    peaks = 1.0 + a * np.cos(2 * T - 0.37) * np.cos(Z - 0.21)  # two equal maxima, neither on the grid
+    exact_max, exact_min = 1.0 + a, 1.0 - a
+    for tilt in (1e-13, -1e-13, 1e-11, 0.0):  # which grid peak is the argmax changes with the tilt's sign
+        modB = jnp.asarray((peaks + tilt * np.cos(T))[None])
+        bmax = float(bs._interpolant_extremum(modB, 1.0)[0])
+        bmin = float(bs._interpolant_extremum(modB, -1.0)[0])
+        assert abs(bmax - exact_max) < 1e-10 and abs(bmin - exact_min) < 1e-10
+        assert bmax >= float(jnp.max(modB)) and bmin <= float(jnp.min(modB))

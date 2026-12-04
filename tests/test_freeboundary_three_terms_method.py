@@ -187,7 +187,10 @@ def test_normal_subspace_rebase_keeps_the_values_and_gradient_matches():
                        boundary_ftol=1e-8)
     model = problem.model
     assert model.normal_subspace and model._normal_subspace is not None
-    assert model.n_boundary < model._normal_subspace["nb_full"]
+    # the normal-share cut keeps every direction of normal share >= label_normal_share: on this small case all of
+    # them, so the gauge may keep the full count
+    assert model.n_boundary <= model._normal_subspace["nb_full"]
+    assert model._normal_subspace["state"]["cut"]["kept"] == model.n_boundary
     x0 = problem.x0
     _, grad = problem.value_and_grad(x0)
     h = 2e-3

@@ -1238,7 +1238,13 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
         got = evaluate(x_new)
         nfev += 1
         cost_new = np.inf if got is None else 0.5 * got[0] @ got[0]
-        rho = (cost - cost_new) / predicted if predicted > 0 else -np.inf
+        # no certified equilibrium, or a row that is not finite: a failed step.  It shrinks the radius (rho = -inf)
+        # and is never a slow step, so failures alone end the fit by its radius, never as a stall (which a refresh
+        # can count as converged), and a NaN cost cannot repeat the same step until max_nfev.
+        failed = not np.isfinite(cost_new)
+        if failed:
+            cost_new = np.inf
+        rho = (cost - cost_new) / predicted if predicted > 0 and not failed else -np.inf
         if verbose:
             print(f"Levenberg-Marquardt step {nfev - 1}: |step| {length:.2e} (radius {radius:.2e}), cost "
                   f"{cost:.6e} -> {cost_new:.6e}, gain ratio {rho:.2f} ({time.perf_counter() - started:.1f} s)",
@@ -1249,7 +1255,7 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
         elif rho > LM_GOOD_GAIN and length > LM_AT_RADIUS * radius:
             radius = LM_GROW * radius
         at_x = fresh and not accepted  # J is still the Jacobian at x
-        small_gain = cost_new > slow_cost * cost
+        small_gain = not failed and cost_new > slow_cost * cost
         # not the Jacobian's fault: a failed step at x itself, or a step on a fresh J that gained what was predicted
         excused = (at_x and cost_new >= cost) or (fresh and rho > LM_GOOD_GAIN)
         slow = slow + 1 if small_gain and not excused else 0

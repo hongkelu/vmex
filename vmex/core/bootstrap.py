@@ -162,14 +162,76 @@ jax.tree_util.register_dataclass(
 # ===========================================================================
 
 
-def _interpolant_extremum(modB: Array, sign: float, *, newton_steps: int = 4) -> Array:
+#: Grid points the interpolant's extremum is refined from (:func:`_interpolant_extremum`), the largest ``sign * B``
+#: first.  One start is not enough: |B| often has several equal grid extrema (stellarator-symmetric copies of one
+#: peak, or two peaks), ``argmax`` picks among them by round-off, and the refinement from a poor one can stall; on a
+#: converged QA state (8 x 8, ns 51) that made Bmax at s 0.53 jump by 2.3e-5 relative between solves 1e-12 apart, and
+#: a self-consistent bootstrap row by 1.3e-4 (17 % of the boundary fit's cost).
+EXTREMUM_STARTS = 8
+
+
+def _interpolant_extremum(modB: Array, sign: float, *, newton_steps: int = 8,
+                          starts: int | None = None) -> Array:
     """``sign * max(sign * B)`` per surface, of the trigonometric interpolant of the grid values ``modB``.
 
-    ``modB`` is ``(nsurf, ntheta, nzeta)`` on a uniform periodic grid.  Newton steps on the interpolant
-    from the grid extremum find the continuous one; its location is held fixed when differentiating, so
-    the derivative is that of the interpolant's extremum (envelope theorem) -- continuous where the
-    grid extremum jumps between points, unlike a hard grid ``max``.
+    ``modB`` is ``(nsurf, ntheta, nzeta)`` on a uniform periodic grid.  From each of the ``starts`` (default
+    :data:`EXTREMUM_STARTS`) grid points of largest ``sign * B``, steps on the interpolant climb to its local
+    extremum: a Newton step where the Hessian has the extremum's sign, else a gradient step of length
+    ``|g| / |H|_F`` (an ascent step for a function whose curvature is bounded by ``|H|_F``), each clipped to one
+    grid cell and taken only if it improves the value (else half of it, else none).  The extremum is the best of
+    the starts, never inside the grid one, so equal or nearly equal grid extrema give the same value whichever
+    ``argmax`` picks.  The locations are held fixed when differentiating, so the derivative is that of the
+    interpolant's extremum (envelope theorem) -- continuous where the grid extremum jumps between points, unlike a
+    hard grid ``max``.
     """
+    nsurf, nt, nz = modB.shape
+    k = int(min(EXTREMUM_STARTS if starts is None else starts, nt * nz))
+    F = jnp.fft.fft2(modB, axes=(1, 2)) / (nt * nz)
+    kt = jnp.asarray(np.fft.fftfreq(nt, 1.0 / nt), dtype=modB.dtype)[:, None]
+    kz = jnp.asarray(np.fft.fftfreq(nz, 1.0 / nz), dtype=modB.dtype)[None, :]
+
+    def value_grad_hess(Fs, t, z):
+        terms = Fs * jnp.exp(1j * (kt * t + kz * z))
+        b = jnp.real(jnp.sum(terms))
+        g = jnp.real(jnp.stack([jnp.sum(1j * kt * terms), jnp.sum(1j * kz * terms)]))
+        h = -jnp.real(jnp.array([[jnp.sum(kt * kt * terms), jnp.sum(kt * kz * terms)],
+                                 [jnp.sum(kt * kz * terms), jnp.sum(kz * kz * terms)]]))
+        return b, g, h
+
+    def value(Fs, t, z):
+        return jnp.real(jnp.sum(Fs * jnp.exp(1j * (kt * t + kz * z))))
+
+    cell = jnp.asarray([2 * np.pi / nt, 2 * np.pi / nz], dtype=modB.dtype)
+
+    def climb(Fs, idx):
+        t = 2 * jnp.pi * (idx // nz) / nt
+        z = 2 * jnp.pi * (idx % nz) / nz
+        for _ in range(newton_steps):
+            b, g, h = value_grad_hess(Fs, t, z)
+            newton = -jnp.linalg.solve(h, g)
+            curved = (jnp.all(jnp.isfinite(newton)) & (jnp.linalg.det(h) > 0) & (sign * h[0, 0] < 0))
+            ascent = sign * g / (jnp.sqrt(jnp.sum(h * h)) + jnp.finfo(modB.dtype).tiny)
+            step = jnp.clip(jnp.where(curved, newton, ascent), -cell, cell)
+            step = jnp.where(jnp.all(jnp.isfinite(step)), step, 0.0)
+            full = sign * value(Fs, t + step[0], z + step[1])
+            half = sign * value(Fs, t + 0.5 * step[0], z + 0.5 * step[1])
+            take = jnp.where(full >= sign * b, 1.0, jnp.where(half >= sign * b, 0.5, 0.0))
+            t, z = t + take * step[0], z + take * step[1]
+        return t, z
+
+    def locate(Fs, Bs):
+        _, idx = jax.lax.top_k(sign * Bs, k)
+        return jax.vmap(lambda i: climb(Fs, i))(idx)
+
+    t, z = jax.vmap(locate)(jax.lax.stop_gradient(F), jax.lax.stop_gradient(modB.reshape(nsurf, -1)))
+    values = jax.vmap(lambda Fs, a, b: jax.vmap(lambda ai, bi: value(Fs, ai, bi))(a, b))(F, t, z)  # (nsurf, k)
+    grid = sign * jnp.max(sign * modB.reshape(nsurf, -1), axis=1)
+    return sign * jnp.maximum(jnp.max(sign * values, axis=1), sign * grid)  # never inside the grid extremum
+
+
+def _interpolant_extremum_single_start(modB: Array, sign: float, *, newton_steps: int = 4) -> Array:
+    """The earlier :func:`_interpolant_extremum`: Newton steps from the grid ``argmax`` alone (kept for comparison;
+    its value jumps when ``argmax`` changes between equal grid extrema)."""
     nsurf, nt, nz = modB.shape
     F = jnp.fft.fft2(modB, axes=(1, 2)) / (nt * nz)
     kt = jnp.asarray(np.fft.fftfreq(nt, 1.0 / nt), dtype=modB.dtype)[:, None]

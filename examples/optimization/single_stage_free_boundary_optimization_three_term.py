@@ -138,7 +138,7 @@ MAX_ITERATIONS = None              # VMEC iteration cap of every solve (None: th
 # Virtual-casing grid points per field period, each angle. Its singular quadrature (NT, NP) is
 # (4 nfp VC_GRID, 2 VC_GRID), 384 x 96 for nfp 2 (grid x grid leaves a ~3e-4 tangential plasma-field error; see
 # ThreeTermsModel).
-VC_GRID = 48
+VC_GRID = int(os.environ.get("VC_GRID", 48))
 CHUNK = 4                          # Jacobian columns per batch (memory)
 BOUNDARY_FTOL = 1e-3               # relative cost change at which a trial's boundary steps stop
 BOUNDARY_MAX_RESIDUAL = 0.05       # largest interface RMS (B.n, pressure balance or K, over |B|) of a solved trial

@@ -362,6 +362,37 @@ def maybe_reset_gauge(problem, x) -> bool:
     return True
 
 
+class _InterfaceRows:
+    """The model seen by a boundary-only re-label fit: its evaluations and Jacobians cut to the interface rows.
+
+    With the current held, the self-consistent bootstrap rows would resist the re-label (moving the boundary moves the
+    Redl target while the current cannot follow), and the fit stalled (B.n 1.33e-4 against 7.4e-5 without them).  The
+    current is re-fitted with them by the polish that follows."""
+
+    def __init__(self, model, n_rows):
+        self._model, self._n = model, int(n_rows)
+
+    @property
+    def x0(self):
+        return self._model.x0
+
+    @property
+    def _radius(self):
+        return self._model._radius
+
+    @_radius.setter
+    def _radius(self, value):
+        self._model._radius = value
+
+    def evaluate(self, x, params, field, seed=None):
+        got = self._model.evaluate(x, params, field, seed=seed)
+        return None if got is None else (np.asarray(got[0])[:self._n], got[1])
+
+    def linearize(self, x, aux, field, extra=None):
+        J, dz, batch, aux = self._model.linearize(x, aux, field, extra=extra)
+        return np.asarray(J)[:self._n], dz, batch, aux
+
+
 def relabel(problem, x) -> bool:
     """Re-label at an accepted point: fit every Fourier boundary mode (no label rows) from the accepted fit to the
     gauge-free root of the design ``x``, and move the gauge's reference there (``d = 0``).
@@ -399,8 +430,9 @@ def relabel(problem, x) -> bool:
     x_full = np.r_[b_full, rest]
     ess_full = _ess_scale(model.fixed, model.max_mode, 1.2, vary_major_radius=True)
     # With a self-consistent current in the fit, the full fit's Levenberg-Marquardt steps stalled far from the
-    # gauge-free root (B.n 1.34e-4 against 7.4e-5): the boundary alone is re-labelled, the current held at its
-    # accepted values, and the accepted point is then polished in the gauge (boundary and current) as a trial is.
+    # gauge-free root (B.n 1.34e-4 against 7.4e-5): the boundary alone is re-labelled on the interface rows alone, the
+    # current held at its accepted values, and the accepted point is then polished in the gauge (boundary and current,
+    # every row) as a trial is.
     boundary_only = bool(method.relabel_boundary_only) and rest.size > 0
     fit = None
     try:
@@ -415,7 +447,9 @@ def relabel(problem, x) -> bool:
             model.with_boundary = ns["base_with_boundary"]
             model.x_scale = np.r_[ess_full, saved[3][nd_old:]]
             model.x0, start = x_full.copy(), x_full.copy()
-        fit = cold_fit_in_rounds(model, params, field, x0=start, ftol=method.relabel_ftol,
+        n_int = int(model._n_interface)
+        fitted = _InterfaceRows(model, n_int) if boundary_only else model
+        fit = cold_fit_in_rounds(fitted, params, field, x0=start, ftol=method.relabel_ftol,
                                  jacobian_ftol=method.relabel_ftol, max_nfev=method.relabel_max_nfev,
                                  rounds=method.relabel_rounds, slow_cost=1.0 - method.relabel_ftol, log=problem._log)
     except (VmecError, RuntimeError, np.linalg.LinAlgError, ValueError) as exc:
@@ -429,6 +463,9 @@ def relabel(problem, x) -> bool:
     problem.stats["boundary_evaluations"] += int(fit.get("nfev", 0))
     problem.stats["linearizations"] += int(fit.get("njev", 0))
     cost_new = 0.5 * float(np.asarray(fit["rows"]) @ np.asarray(fit["rows"]))
+    if boundary_only:  # the fit's own cost: the interface rows'
+        r_old = np.asarray(old_sol["rows"], dtype=float)[:n_int]
+        cost_old = 0.5 * float(r_old @ r_old)
     if not (cost_new < cost_old and problem._fits(fit, field)):
         problem._log(f"[normal_subspace] re-label kept the gauged fit (cost {cost_old:.4e} -> {cost_new:.4e})")
         return False

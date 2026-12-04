@@ -161,6 +161,8 @@ from solvax import (
     gmres as _solvax_gmres,
 )
 
+from solvax.direct import NormalizedBlockTridiagFactors
+
 from .device import (
     AUTO, _put_numeric_leaves, commit_to_single_device, resolve_implicit_device,
 )
@@ -1868,6 +1870,111 @@ def _refine_block_factor_core(z: SpectralState, params: ImplicitParams,
     return (system.factors, system.row_scale, system.column_scale, *raw)
 
 
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _scatter_probe_piece(band, colored, picked, lo):
+    """``band`` (donated: written in place) with columns ``lo, lo + 1, ...`` of rows ``picked`` set from the probe
+    responses ``colored`` (``(columns, ns, block)``, the transposed layout :func:`_colored_bands` writes)."""
+    width = colored.shape[0]
+    values = jnp.transpose(colored[:, picked, :], (1, 2, 0))
+    return band.at[picked[:, None, None], jnp.arange(band.shape[1])[None, :, None],
+                   (lo + jnp.arange(width))[None, None, :]].set(values)
+
+
+@functools.partial(jax.jit, donate_argnums=(0, 1))
+def _zero_band_ends(lower, upper):
+    return lower.at[0].set(0.0), upper.at[-1].set(0.0)
+
+
+def _staged_raw_bands(z, params, frozen, dof_mask, cfg):
+    """Stage 1 of :func:`_staged_block_factor`: :func:`_colored_bands`' raw bands at ``z``, its probes run as
+    programs of at most :data:`_LARGE_PROBE_BYTES` of responses (:func:`_refine_probe_core`) and each piece written
+    into the bands in place.  One program for the whole build held a color's responses (a band) and its scatter's
+    copies beside the bands: 8.6 GiB of temporaries at 20 x 20 on 101 surfaces, past a 32 GB GPU at 24 x 24."""
+    ns, mn = int(cfg.resolution.ns), int(dof_mask.R_cos.shape[1])
+    block = len(_active_state_fields(cfg)) * mn
+    dtype = frozen.R_cos.dtype
+    chunk = min(block, max(8, _COLORED_PROBE_BUDGET // ns))  # the colored build's own probe batch
+    pieces = -(-ns * block * block * np.dtype(dtype).itemsize // _LARGE_PROBE_BYTES)
+    width = -(-block // pieces)
+    rows = np.arange(ns)
+    bands = [jnp.zeros((ns, block, block), dtype) for _ in range(3)]
+    for color in range(3):
+        for lo in range(0, block, width):
+            hi = min(lo + width, block)
+            colored = _refine_probe_core(z, params, frozen, dof_mask,
+                                         jnp.arange(color * block + lo, color * block + hi), cfg, chunk)
+            for k, offset in enumerate((-1, 0, 1)):  # row i reads its neighbor i + offset's response
+                picked = jnp.asarray(rows[np.clip(rows + offset, 0, ns - 1) % 3 == color])
+                bands[k] = _scatter_probe_piece(bands[k], colored, picked, jnp.int32(lo))
+            del colored
+    lower, diagonal, upper = bands
+    lower, upper = _zero_band_ends(lower, upper)
+    return lower, diagonal, upper
+
+
+@functools.partial(jax.jit, donate_argnums=(0, 1, 2))
+def _staged_scale_core(lower, diagonal, upper):
+    """Stage 2: :func:`_scale_bands` in the raw bands' own (donated) buffers."""
+    return _scale_bands(lower, diagonal, upper)
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _put_block(stack, block, index):
+    """``stack`` (donated: written in place) with block ``index`` set to ``block``."""
+    return jax.lax.dynamic_update_index_in_dim(stack, block.astype(stack.dtype), index, axis=0)
+
+
+@jax.jit
+def _take_block(stack, index):
+    return jax.lax.dynamic_index_in_dim(stack, index, axis=0, keepdims=False)
+
+
+@jax.jit
+def _normalized_factor_block(d_k, u_k, l_k, coupling_next, first, last):
+    """One row of :func:`solvax.block_thomas_factor`'s normalized sweep: ``Delta_k = D_k - U_k C_{k+1}`` (``D_k`` on
+    the last row), its LU factors, and ``C_k = Delta_k^{-1} L_k`` (zero on the first row)."""
+    delta = jax.scipy.linalg.lu_factor(d_k - jnp.where(last, 0, u_k) @ coupling_next)
+    return delta[0], delta[1], jax.scipy.linalg.lu_solve(delta, jnp.where(first, 0, l_k))
+
+
+def _blockwise_normalized_factor(lower, diagonal, upper):
+    """:func:`solvax.block_thomas_factor` (``normalized=True``) one block row per program, in place.
+
+    The Schur LU factors are written into ``diagonal``'s buffer and the couplings into ``lower``'s, row by row from
+    the last (both donated: each row's block is read before it is overwritten), so the factorization needs a few
+    blocks beyond the bands.  One program for the whole sweep chose a column-major layout for its stacked outputs (the
+    GPU LU's) and copied them into the row-major bands: two bands of temporaries, 8.8 GiB at 20 x 20 on 101 surfaces.
+    """
+    n, m = diagonal.shape[0], diagonal.shape[-1]
+    pivots = jnp.zeros((n, m), jnp.int32)
+    coupling_next = jnp.zeros((m, m), diagonal.dtype)
+    for k in range(n - 1, -1, -1):
+        index = jnp.int32(k)
+        d_k, u_k, l_k = (_take_block(band, index) for band in (diagonal, upper, lower))
+        lu, piv, coupling_next = _normalized_factor_block(d_k, u_k, l_k, coupling_next, k == 0, k == n - 1)
+        del d_k, u_k, l_k
+        diagonal = _put_block(diagonal, lu, index)
+        lower = _put_block(lower, coupling_next, index)
+        pivots = _put_block(pivots, piv, index)
+    return NormalizedBlockTridiagFactors(diagonal, pivots, lower, upper)
+
+
+def _staged_block_factor(z, params, frozen, dof_mask, cfg):
+    """:func:`_refine_block_factor_core`'s output for a large system, built in three programs whose buffers are
+    donated from one to the next: raw bands, scaled in place, factored in place.
+
+    One program holds the raw and the scaled bands and the factors at once: 20 x 20 on 101 surfaces (4.3 GiB a band)
+    measured 13.0 GiB of factors and 13.1 GiB of temporaries, past a 32 GB GPU.  Staged, the peak is the three bands
+    and a piece of probe responses.  The arithmetic is the single program's
+    (:func:`_scale_bands`, then :func:`_blockwise_normalized_factor`: solvax's normalized Thomas sweep).
+    """
+    lower, diagonal, upper = _staged_raw_bands(z, params, frozen, dof_mask, cfg)
+    lower, diagonal, upper, row_scale, column_scale = _staged_scale_core(lower, diagonal, upper)
+    # a large system is factored by Thomas (_block_factor), normalized: here one block row per program, in place
+    factors = _blockwise_normalized_factor(lower, diagonal, upper)
+    return (factors, row_scale, column_scale, None, None, None)
+
+
 @functools.partial(jax.jit, static_argnames=("cfg",))
 def _refine_block_step_core(z: SpectralState, params: ImplicitParams,
                             frozen: SpectralState, dof_mask: SpectralState,
@@ -2020,7 +2127,12 @@ def _block_bands(cfg: ImplicitConfig, params: ImplicitParams,
         _LAST_BANDS.clear()  # a large factorization alone at a time, whichever config (tight, trial) built the last
     else:
         _LAST_BANDS.pop(cfg, None)  # released before its replacement is built: two sets need not fit together
-    bands = _refine_block_factor_core(*arguments, cfg, _probe_responses(cfg, arguments))
+    responses = _probe_responses(cfg, arguments)
+    if responses is None and _large_bands(cfg.resolution.ns, len(_active_state_fields(cfg))
+                                          * int(dof_mask.R_cos.shape[1]), frozen.R_cos.dtype):
+        bands = _staged_block_factor(*arguments, cfg)  # in three programs: no raw, scaled and factored copies at once
+    else:
+        bands = _refine_block_factor_core(*arguments, cfg, responses)
     _LAST_BANDS[cfg] = (key, zp, bands)
     return bands
 
@@ -3066,6 +3178,9 @@ def _colored_bands(operator, pack, unpack, project, ns, block_size, dtype, chunk
     return lower.at[0].set(0.0), diagonal, upper.at[-1].set(0.0)
 
 
+#: Largest piece of one color's probe responses the staged band build holds at a time (:func:`_staged_raw_bands`).
+_LARGE_PROBE_BYTES = 2**30
+
 #: Largest cyclic-reduction tree kept on an accelerator.  The tree stores about five bands (per level the
 #: eliminated rows' LU factors, two transfers and two couplings), Thomas' normalized factors two.  Up to 10 x 10
 #: modes on 51 surfaces (0.7 GiB) the shorter dependency chain stays; on 201 surfaces (12 x 12: 5.6 GiB against
@@ -3076,6 +3191,33 @@ _CYCLIC_REDUCTION_MAX_BYTES = 2 * 2**30
 def _large_bands(ns, block_size, dtype) -> bool:
     """A block system past :data:`_CYCLIC_REDUCTION_MAX_BYTES`: built, factored and stored for memory, not speed."""
     return 5 * int(ns) * int(block_size) ** 2 * np.dtype(dtype).itemsize > _CYCLIC_REDUCTION_MAX_BYTES
+
+
+def _scale_bands(lower, diagonal, upper):
+    """Row- then column-equilibrated bands: ``(lower, diagonal, upper, row_scale, column_scale)``, the factored
+    system being ``diag(row_scale) A diag(column_scale)``."""
+    ns = lower.shape[0]
+    tiny = jnp.finfo(diagonal.dtype).tiny
+    row_norm = jnp.maximum(
+        jnp.max(jnp.abs(diagonal), axis=-1),
+        jnp.maximum(jnp.max(jnp.abs(lower), axis=-1),
+                    jnp.max(jnp.abs(upper), axis=-1)))
+    row_scale = 1.0 / jnp.maximum(row_norm, tiny)
+    lower_r = row_scale[:, :, None] * lower
+    diagonal_r = row_scale[:, :, None] * diagonal
+    upper_r = row_scale[:, :, None] * upper
+    column_norm = jnp.max(jnp.abs(diagonal_r), axis=-2)
+    column_norm = column_norm.at[:-1].max(
+        jnp.max(jnp.abs(lower_r[1:]), axis=-2))
+    column_norm = column_norm.at[1:].max(
+        jnp.max(jnp.abs(upper_r[:-1]), axis=-2))
+    column_scale = 1.0 / jnp.maximum(column_norm, tiny)
+    lower_scaled = lower_r * column_scale[jnp.maximum(
+        jnp.arange(ns) - 1, 0)][:, None, :]
+    diagonal_scaled = diagonal_r * column_scale[:, None, :]
+    upper_scaled = upper_r * column_scale[jnp.minimum(
+        jnp.arange(ns) + 1, ns - 1)][:, None, :]
+    return lower_scaled, diagonal_scaled, upper_scaled, row_scale, column_scale
 
 
 def _block_factor(lower, diagonal, upper, cfg):
@@ -3257,26 +3399,8 @@ def _raw_block_system(
                 jacobians[:-1], rows[:-1] + 1 - starts[:-1]))
             lower = lower.at[0].set(jnp.zeros_like(lower[0]))
             upper = upper.at[-1].set(jnp.zeros_like(upper[-1]))
-        tiny = jnp.finfo(dtype).tiny
-        row_norm = jnp.maximum(
-            jnp.max(jnp.abs(diagonal), axis=-1),
-            jnp.maximum(jnp.max(jnp.abs(lower), axis=-1),
-                        jnp.max(jnp.abs(upper), axis=-1)))
-        row_scale = 1.0 / jnp.maximum(row_norm, tiny)
-        lower_r = row_scale[:, :, None] * lower
-        diagonal_r = row_scale[:, :, None] * diagonal
-        upper_r = row_scale[:, :, None] * upper
-        column_norm = jnp.max(jnp.abs(diagonal_r), axis=-2)
-        column_norm = column_norm.at[:-1].max(
-            jnp.max(jnp.abs(lower_r[1:]), axis=-2))
-        column_norm = column_norm.at[1:].max(
-            jnp.max(jnp.abs(upper_r[:-1]), axis=-2))
-        column_scale = 1.0 / jnp.maximum(column_norm, tiny)
-        lower_scaled = lower_r * column_scale[jnp.maximum(
-            jnp.arange(ns) - 1, 0)][:, None, :]
-        diagonal_scaled = diagonal_r * column_scale[:, None, :]
-        upper_scaled = upper_r * column_scale[jnp.minimum(
-            jnp.arange(ns) + 1, ns - 1)][:, None, :]
+        lower_scaled, diagonal_scaled, upper_scaled, row_scale, column_scale = _scale_bands(
+            lower, diagonal, upper)
         factors = (_block_factor(
             lower_scaled, diagonal_scaled, upper_scaled, cfg)
                    if factor else None)
@@ -3311,9 +3435,7 @@ def _raw_block_solve(
     packed = jax.vmap(system.pack)(rhs_batch)
     packed = packed * (system.column_scale if transpose
                        else system.row_scale)[None]
-    solution = block_thomas_solve(
-        system.factors, jnp.moveaxis(packed, 0, -1), transpose=transpose
-    )
+    solution = _block_solve(system.factors, jnp.moveaxis(packed, 0, -1), transpose=transpose)
     solution = solution * (system.row_scale if transpose
                            else system.column_scale)[..., None]
     solution = jax.vmap(
@@ -3352,6 +3474,77 @@ def _unpack_active(cfg: ImplicitConfig, matrix: Array) -> SpectralState:
         for name in _STATE_FIELDS})
 
 
+def _indexed_normalized_solve(factors, rhs: Array, transpose: bool = False) -> Array:
+    """:func:`solvax.block_thomas_solve` of normalized factors, every block read in place by index.
+
+    The same substitution as solvax's (primal: ``y_k = Delta_k^{-1} (b_k - U_k y_{k+1})`` upward, then
+    ``x_k = y_k - C_k x_{k-1}`` downward; transposed: ``y_k = b_k - C_{k+1}^T y_{k+1}`` upward, then
+    ``x_k = Delta_k^{-T} (y_k - U_{k-1}^T x_{k-1})`` downward), but the Schur LU factors are read by index like the
+    bands, and each block's triangular solves take its free transpose (column-major, as the GPU solve wants): given
+    the stored blocks, XLA relaid out the whole stack in the program that solves (the 8.8 GiB that put 20 x 20 on 101
+    surfaces past a 32 GB GPU beside the factors themselves).
+    """
+    delta_lu, delta_piv, coupling, upper = factors
+    n = rhs.shape[0]
+    trans = 1 if transpose else 0
+    fdt, work = delta_lu.dtype, jnp.result_type(rhs, coupling)
+    read = lambda values, index: jax.lax.dynamic_index_in_dim(values, index, axis=0, keepdims=False)  # noqa: E731
+    write = lambda values, block, index: jax.lax.dynamic_update_index_in_dim(  # noqa: E731
+        values, block, index, axis=0)
+    swap = lambda a: jnp.swapaxes(a, -1, -2)  # noqa: E731
+
+    m = delta_lu.shape[-1]
+    tri = jax.lax.linalg.triangular_solve
+
+    def tsolve(index, v):
+        # jax.scipy.linalg.lu_solve's two triangular solves and permutation, on a = lu^T: the GPU triangular solve
+        # takes column-major blocks, and the transpose of a stored (row-major) block is one, free.  Given lu itself,
+        # XLA relaid out the whole stack once outside the loops (4.3 GiB at 20 x 20 on 101 surfaces).
+        a = jnp.swapaxes(read(delta_lu, index), -1, -2)
+        perm = jax.lax.linalg.lu_pivots_to_permutation(read(delta_piv, index), m)
+        x = v.astype(fdt)
+        x = x.reshape(m, -1)
+        if transpose:  # A^T x = b, A = P L U: U^T z = b, L^T w = z, x = P w
+            x = tri(a, x, left_side=True, lower=True)
+            x = tri(a, x, left_side=True, lower=False, unit_diagonal=True)
+            x = x[jnp.argsort(perm)]
+        else:  # A x = b: L y = P^T b, U x = y
+            x = tri(a, x[perm], left_side=True, lower=False, transpose_a=True, unit_diagonal=True)
+            x = tri(a, x, left_side=True, lower=True, transpose_a=True)
+        return x.reshape(v.shape).astype(work)
+
+    def up(j, carry):
+        y_next, values = carry
+        k = n - 1 - j
+        b_k = read(values, k)
+        if transpose:
+            y_k = jnp.where(k == n - 1, b_k, b_k - swap(read(coupling, jnp.minimum(k + 1, n - 1))) @ y_next)
+        else:
+            y_k = tsolve(k, jnp.where(k == n - 1, b_k, b_k - read(upper, k) @ y_next))
+        return y_k, write(values, y_k, k)
+
+    def down(k, carry):
+        x_previous, values = carry
+        y_k = read(values, k)
+        if transpose:
+            x_k = tsolve(k, jnp.where(k == 0, y_k, y_k - swap(read(upper, jnp.maximum(k - 1, 0))) @ x_previous))
+        else:
+            x_k = jnp.where(k == 0, y_k, y_k - read(coupling, k) @ x_previous)
+        return x_k, write(values, x_k, k)
+
+    zero = jnp.zeros(rhs.shape[1:], work)
+    _, values = jax.lax.fori_loop(0, n, up, (zero, rhs.astype(work)))
+    _, values = jax.lax.fori_loop(0, n, down, (zero, values))
+    return values
+
+
+def _block_solve(factors, rhs: Array, transpose: bool = False) -> Array:
+    """:func:`solvax.block_thomas_solve`, through :func:`_indexed_normalized_solve` for normalized factors."""
+    if isinstance(factors, NormalizedBlockTridiagFactors):
+        return _indexed_normalized_solve(factors, rhs, transpose)
+    return block_thomas_solve(factors, rhs, transpose=transpose)
+
+
 def _block_inverse_apply(
     factors: Any,
     pack: Callable,
@@ -3368,8 +3561,7 @@ def _block_inverse_apply(
         raise ValueError("raw block factors were not requested")
     packed = pack(project(rhs))
     packed = packed * (column_scale if transpose else row_scale)
-    solution = block_thomas_solve(
-        factors, packed[..., None], transpose=transpose)[..., 0]
+    solution = _block_solve(factors, packed[..., None], transpose=transpose)[..., 0]
     solution = solution * (row_scale if transpose else column_scale)
     return project(unpack(solution))
 

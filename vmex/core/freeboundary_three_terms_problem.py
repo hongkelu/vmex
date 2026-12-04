@@ -584,10 +584,11 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         state's."""
         if "J" in sol:
             return sol["J"]
-        if sol.get("_rebased", False):
+        if sol.get("_rebased", False) or not getattr(self.model, "has_rows", True):
             # After rebase/gauge_at_fit the boundary itself did not move; only the normal-subspace basis changed, so
             # refresh the exact Jacobian directly without running a redundant second polish.  The flag stays until
             # the linearization succeeded: a failed one must not leave the accepted fit to a polish that moves it.
+            # A model without rows (a fixed boundary, the current not solved in it) has no fit to polish either.
             xj = jnp.asarray(x)
             field = self.field(xj)
             extra = self._plasma_directions(sol["params"], xj) if self._plasma.size else None

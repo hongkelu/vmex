@@ -680,6 +680,8 @@ class ThreeTermsModel:
             configure(self.fixed)
             im._HOT_CACHE[self.cfg] = state
         self.seed = (state, mask)
+        # A fixed boundary with the current held (or a design variable) has no fit rows: nothing to fit or push.
+        self.has_rows = not (self.fixed_boundary and self.bootstrap is None)
         if not self.fixed_boundary:
             self._interface_setup(state, nphi, ntheta, digits, quadrature, weights, label_weight, net_current_weight,
                                   labelling)
@@ -1033,8 +1035,11 @@ class ThreeTermsModel:
         ends = np.cumsum([jax.tree.leaves(batch)[0].shape[0] for batch in groups])
         parts = [(jax.tree.map(lambda a: a[lo:hi], dz_all), batch)
                  for lo, hi, batch in zip(np.r_[0, ends[:-1]], ends, groups)]
-        columns = np.hstack([np.asarray(self._push_rows(state, mask, params_x, dz, batch, field)).T
-                             for dz, batch in parts])
+        if self.has_rows:
+            columns = np.hstack([np.asarray(self._push_rows(state, mask, params_x, dz, batch, field)).T
+                                 for dz, batch in parts])
+        else:  # no rows: the responses (the gradient's) without columns
+            columns = np.zeros((0, int(ends[-1]) if len(ends) else 0))
         del bands, dz_all
         if self._im._large_bands(self.cfg.resolution.ns, len(self._im._active_state_fields(self.cfg))
                                  * int(mask.R_cos.shape[1]), state.R_cos.dtype):
@@ -1042,7 +1047,8 @@ class ThreeTermsModel:
             # holds one block factorization at a time beside them (16 x 16 on 201 surfaces: 4.7 GiB)
             parts = [(jax.tree.map(np.asarray, dz), batch) for dz, batch in parts]
             join = lambda *a: np.concatenate(a)  # noqa: E731
-        dz = jax.tree.map(join, *[dz for dz, _ in parts[:n_coordinates]])
+        dz = (jax.tree.map(join, *[dz for dz, _ in parts[:n_coordinates]]) if n_coordinates
+              else jax.tree.map(lambda a: a[:0], parts[0][0]))  # no coordinates (a fixed boundary): an empty batch
         self._linearization = (np.asarray(x, dtype=float).copy(), state, mask, dz)
         if extra is not None:
             dz = jax.tree.map(join, dz, parts[-1][0])

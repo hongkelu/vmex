@@ -17,7 +17,7 @@ virtual casing, effective ripple, turbulence proxies and external optimizers
   examples do not run, except `QA_optimization.py` and `pwO_optimization.py`,
   which call `vmex.optimize.scipy_least_squares` to pass the callback there),
   `netCDF4`, `h5py`, `matplotlib`, `packaging`, `filelock`,
-  `booz_xform_jax>=0.5.2` and `solvax>=0.36.2` (the linear solvers). `import
+  `booz_xform_jax>=0.5.2` and `solvax>=0.37.0` (the linear solvers and the profile splines). `import
   vmex` refuses a too-old `jax`, `jaxlib` or `scipy` and names the package to
   upgrade.
 
@@ -49,12 +49,14 @@ can reproduce each step yourself.
 | extra | adds | used by |
 |---|---|---|
 | `vmex[coils]` | `essos>=0.22.0` | coil fields, free boundary from coils, single-stage examples, alpha tracing |
-| `vmex[freeb]` | `virtual-casing-jax>=0.0.17` | virtual-casing exterior fields (`VmecExtender`) |
-| `vmex[neoclassical]` | `neo-jax>=1.2.0` | effective ripple |
-| `vmex[alfven]` | `alfvex>=1.2.0`, `matplotlib` | shear-Alfven continuum gaps and modes (`vmex --alfven`) |
+| `vmex[freeb]` | `virtual-casing-jax>=0.0.18` | virtual-casing exterior fields (`VmecExtender`) |
+| `vmex[neoclassical]` | `neo-jax>=1.3.0` | effective ripple |
+| `vmex[alfven]` | `alfvex>=2.0.0`, `matplotlib` | shear-Alfven continuum gaps and modes (`vmex --alfven`, via ALFVEX) |
 | `vmex[turbulence]` | `gkx>=2.6.0` (and `jax>=0.10.1`) | gyrokinetic turbulence proxies |
 | `vmex[optimizers]` | `jaxopt`, `optax` | the JAXopt and Optax example drivers |
 | `vmex[all]` | all of the above | every example |
+
+`vmex[alfven]` installs [ALFVEX](https://github.com/uwplasma/ALFVEX) (module and command `alfvex`).
 
 ```console
 pip install "vmex[all]"
@@ -83,8 +85,8 @@ or, with [Pixi](https://pixi.prefix.dev/), `pixi add vmex`. The
 ## From source
 
 ```console
-git clone https://github.com/uwplasma/vmex
-cd vmex
+git clone https://github.com/uwplasma/VMEX
+cd VMEX
 pip install -e .          # editable install, recommended for development
 ```
 

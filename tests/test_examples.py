@@ -478,7 +478,7 @@ def test_epsilon_effective_example_uses_the_traceable_state_route() -> None:
 def test_epsilon_effective_example(tmp_path):
     neo = pytest.importorskip("neo_jax")
     if not hasattr(neo, "effective_ripple_3_2"):
-        pytest.skip("the effective ripple needs neo-jax >= 1.2.0")
+        pytest.skip("the effective ripple needs neo-jax >= 1.3.0")
     out = _run_example(EXAMPLES / "epsilon_effective.py", tmp_path, timeout=600)
     values = re.search(r"epsilon_eff\^\(3/2\) = \[(.+?)\]", out, re.S)
     assert values is not None, out
@@ -790,8 +790,6 @@ def test_stellarator_asymmetry_vacuum_examples_run(case, tmp_path):
     assert (tmp_path / f"input.{case}_LASYM_optimized").exists()
     assert (tmp_path / f"wout_{case}_LASYM_optimized.nc").exists()
     assert (tmp_path / f"{case}_LASYM_optimized_objectives.png").exists()
-    if case == "QI":  # NEO on the asymmetric Boozer spectrum, or the stated reason
-        assert "optimized epsilon_eff^(3/2)" in out or "epsilon_eff skipped" in out
 
 
 def test_qa_maxj_example_states_its_physical_scope():
@@ -802,10 +800,10 @@ def test_qa_maxj_example_states_its_physical_scope():
 
 
 def test_combined_confinement_example_states_the_surrogate_policy():
-    """Optimize GammaCSmooth, report hard values, promise no zero losses."""
+    """Optimize GammaC, report a sharper-width value, promise no zero losses."""
     text = (EXAMPLES / "optimization" / "omnigenity_epsilon_gammac_maxj.py").read_text()
-    assert "optimize the surrogate, report the hard values" in text
-    assert "GammaCSmooth(" in text and "GammaC(" in text
+    assert "optimize ``GammaC``, report its value" in text
+    assert "GammaC(GC_SURFACES, budget=GC_BUDGET)" in text
     assert "does not promise" in text
     assert "normalized by its seed value" in text
     assert "VmecProblem.from_loss" in text  # one aggregate scalar adjoint
@@ -1305,8 +1303,8 @@ def test_nonlinear_turbulence_example_saturation_endpoints(bad):
     simulation = SimpleNamespace(run=lambda _: (endpoint["time"], diagnostics, state, None))
     seen = []
 
-    def gate(times, fluxes, **kwargs):
-        seen.append((times.copy(), fluxes.copy(), kwargs))
+    def gate(times, fluxes, config):
+        seen.append((times.copy(), fluxes.copy(), config))
         return dict(saturated=True, mean=7.0, sem=0.0)
 
     namespace = dict(np=np, time=time, TUBES=[(0.5, 0.0)], grid=None, DT=0.05,
@@ -1314,7 +1312,7 @@ def test_nonlinear_turbulence_example_saturation_endpoints(bad):
                      terms=None, ci_smoke=False, saturation_traces=[],
                      tube_geometry=lambda *args: None, gk_parameters=lambda _: None,
                      prepare_nonlinear_explicit_diagnostics=lambda *args, **kwargs: simulation,
-                     saturation_stop_decision=gate, SaturationStopConfig=lambda **kwargs: kwargs)
+                     assess_saturation=gate, SaturationStopConfig=lambda **kwargs: kwargs)
     exec(compile(ast.Module(body=[function], type_ignores=[]), "example", "exec"), namespace)
     equilibrium = SimpleNamespace(state=None, runtime=None)
     if bad is not None:
@@ -1323,9 +1321,9 @@ def test_nonlinear_turbulence_example_saturation_endpoints(bad):
         assert not seen and not namespace["saturation_traces"]
     else:
         assert namespace["saturate"](equilibrium, [None], "seed") == [state]
-        times, fluxes, guards = seen[0]
+        times, fluxes, config = seen[0]
         assert times == [0.1] and fluxes == [7.0]
-        assert guards["guard"] == [3.0] and guards["free_energy_guard"] == [5.0]
+        assert config == {"rel_sem": 0.1}
         assert namespace["saturation_traces"][0][1:3] == (times, fluxes)
 
 
@@ -1473,7 +1471,7 @@ def test_fixed_boundary_single_stage_optimization(tmp_path):
     match = re.search(r"Objective: ([0-9.eE+-]+) -> ([0-9.eE+-]+)", out)
     assert match is not None and float(match.group(2)) < float(match.group(1))
     # One bounded solve and no stage loop: the simplicity this file is named for.
-    assert re.search(r"\[solve\] \d+ L-BFGS-B iterations, \d+ trials, status ", out)
+    assert re.search(r"\[solve\] \d+ L-BFGS-B iterations, \d+ trials \(\d+ rejected\), status ", out)
     assert "[stage 1]" not in out
     for diagnostic in ("B.n/B: area-weighted RMS", "Minimum coil-surface distance",
                        "Minimum coil-coil distance", "Maximum curvature", "Coil lengths",

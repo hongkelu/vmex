@@ -210,10 +210,9 @@ __all__ = [
     "quasi_isodynamic_residual",  # noqa: F822 - provided lazily by __getattr__ below
     "boozer_modes_from_wout",  # noqa: F822 - provided lazily by __getattr__ below
     "quasi_isodynamic_residual_from_wout",  # noqa: F822 - provided lazily by __getattr__ below
+    "GammaAlpha",  # noqa: F822 - provided lazily by __getattr__ below
     "GammaC",  # noqa: F822 - provided lazily by __getattr__ below
-    "GammaCSmooth",  # noqa: F822 - provided lazily by __getattr__ below
-    "gamma_c_state",  # noqa: F822 - provided lazily by __getattr__ below
-    "gamma_c_smooth_state",  # noqa: F822 - provided lazily by __getattr__ below
+    "fast_ion_from_state",  # noqa: F822 - provided lazily by __getattr__ below
 ]
 
 Array = Any
@@ -225,11 +224,11 @@ def __getattr__(name: str):  # PEP 562 lazy re-export
     if name in ("RedlBootstrapMismatch", "BootstrapFiniteNuResidual"):
         from . import bootstrap
         return getattr(bootstrap, name)
-    # gammac.py sits on the stability/turbulence field-line lane; the lazy
-    # re-export keeps the fast-ion proxy import-light like the f_boot term.
-    if name in ("GammaC", "GammaCSmooth", "gamma_c_state", "gamma_c_smooth_state"):
-        from . import gammac
-        return getattr(gammac, name)
+    # fastion.py needs the optional NEO_JAX; the lazy re-export keeps the
+    # fast-ion proxies import-light like the f_boot term.
+    if name in ("GammaAlpha", "GammaC", "fast_ion_from_state"):
+        from . import fastion
+        return getattr(fastion, name)
     if name in ("quasi_isodynamic_residual", "boozer_modes_from_wout",
                 "quasi_isodynamic_residual_from_wout"):
         from . import qi
@@ -494,6 +493,9 @@ def solve_equilibrium(
     iteration cap, using the same names as the optimization problem API.
     Force-balance polishing is strictly opt-in: the default
     ``polish_force_balance=False`` returns the ordinary converged VMEC state.
+    ``hold_m1=True`` (a :func:`~vmex.core.multigrid.solve_multigrid` keyword)
+    holds the m=1 constrained coordinate on the initial guess, as the
+    implicit lanes do; the default releases it as VMEC2000 does.
     """
     if forward_ftol is not None and "ftol_array" in solve_kwargs:
         raise ValueError("forward_ftol and ftol_array cannot both be supplied")
@@ -2719,10 +2721,11 @@ def _least_squares_implicit(
     Gauss-Newton residual geometry and are jit-compiled once per stage.
 
     The residual and Jacobian graphs run on the device chosen by
-    :func:`vmex.core.device.resolve_implicit_device` — the CPU by default,
-    where the per-dof vmapped adjoint GMRES is far faster than the
-    launch-bound, dof-count-scaling GPU compile (R1); an explicit
-    ``device=`` overrides this.  The forward equilibrium callback uses the
+    :func:`vmex.core.device.resolve_implicit_device`: the GPU when it is the
+    default backend and the block Jacobian is used, else the CPU, where the
+    per-dof vmapped adjoint GMRES is far faster than the launch-bound,
+    dof-count-scaling GPU compile; an explicit ``device=`` overrides
+    this.  The forward equilibrium callback uses the
     solver's independent automatic per-stage placement policy.
 
     Repeated construction with identical content reuses the earlier
@@ -2806,13 +2809,14 @@ def _least_squares_implicit(
         max_fsq_ratio=max_fsq_ratio,
         refine_tol=refine_tol,
     )
-    # Pin the residual/Jacobian graphs to the fastest device for this
-    # launch-bound path (CPU by default; explicit device= honored; None
-    # leaves placement untouched).  The resolved device is ALSO carried in
-    # the static config so the host callback, the cached runtime template,
+    # Pin the residual/Jacobian graphs to the fastest device for this path
+    # (the GPU for the block Jacobian when it is the default backend, else the
+    # CPU; explicit device= honored; None leaves placement untouched).  The
+    # resolved device is ALSO carried in the static config so the host callback, the cached runtime template,
     # and the custom-VJP backward re-enter the same placement context on
     # their own — no outer jax.default_device context needed.
-    jac_device = resolve_implicit_device(device, cfg.resolution)
+    jac_device = resolve_implicit_device(
+        device, cfg.resolution, block_jacobian=jac_solver in ("auto", "block"))
     # Re-canonicalize after the device replace (the implicit.run precedent):
     # a fresh config identity here missed every identity-keyed implicit
     # cache (_template_runtime, the residual lane, _LAST_SOLVE) on repeated

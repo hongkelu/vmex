@@ -123,7 +123,7 @@ def _require_vcj() -> None:
             "vmex.core.virtual_casing requires the optional dependency "
             "'virtual_casing_jax' (canonical repository "
             "https://github.com/uwplasma/virtual_casing_jax). Install it "
-            "with `pip install vmex[freeb]` (virtual-casing-jax>=0.0.8)."
+            "with `pip install vmex[freeb]` (virtual-casing-jax>=0.0.18)."
         ) from _IMPORT_ERROR
 
 
@@ -417,6 +417,7 @@ def _state_field_spectra(inp, state, runtime=None):
     from .fourier import Resolution, mode_table, trig_tables
     from .geometry import (
         apply_lambda_axis_closure,
+        apply_lambda_cos_axis_closure,
         half_mesh_jacobian,
         real_space_geometry,
     )
@@ -455,7 +456,7 @@ def _state_field_spectra(inp, state, runtime=None):
     lambda_sin = apply_lambda_axis_closure(state.L_sin, modes=modes, ntor=ntor)
     geometry = real_space_geometry(
         R_cos=R_cos_p, R_sin=R_sin_p, Z_cos=Z_cos_p, Z_sin=Z_sin_p,
-        lambda_cos=state.L_cos, lambda_sin=lambda_sin,
+        lambda_cos=apply_lambda_cos_axis_closure(state.L_cos, modes=modes), lambda_sin=lambda_sin,
         modes=modes, trig=trig, s=grids.s_full)
     jacobian = half_mesh_jacobian(geometry, s=grids.s_full)
     metrics = metric_elements(geometry, s=grids.s_full)
@@ -511,7 +512,7 @@ def _state_field_spectra(inp, state, runtime=None):
         nfp=nfp, ns=ns, xm=xm, xn=xn, xmn=xm_nyq, xnn=xn_nyq,
         rmnc=rmnc, zmns=zmns, rmns=rmns, zmnc=zmnc,
         bsupu=bsupumnc, bsupv=bsupvmnc, bsupu_s=bsupumns, bsupv_s=bsupvmns,
-        lmns=lmns, lmnc=(apply_lambda_axis_closure(state.L_cos, modes=modes, ntor=ntor)
+        lmns=lmns, lmnc=(apply_lambda_cos_axis_closure(state.L_cos, modes=modes)
                          * jnp.asarray(fields.lamscale) * mode_scale[None, :] if lasym else None),
         phipf=jnp.asarray(prof["phipf"]),
         chipf=(((-1.0 if lflip else 1.0) * jnp.asarray(prof["chipf"]))
@@ -637,7 +638,8 @@ def plan_vc_precision(
     surface_data: "VmecSurfaceFieldData",
     *,
     digits: int = 4,
-    chunk_size: int = 1024,
+    chunk_size: int | str = "auto",
+    target_chunk_size: int | str = "auto",
     quad_nt: int | None = None,
     quad_np: int | None = None,
 ):
@@ -654,7 +656,7 @@ def plan_vc_precision(
     cfg = ExteriorFieldConfig(
         digits=int(digits),
         chunk_size=chunk_size,
-        target_chunk_size=8,
+        target_chunk_size=target_chunk_size,
         dtype="float64",
     )
     field = VirtualCasingExteriorField(surface_data, cfg)
@@ -665,7 +667,8 @@ def plasma_field_on_boundary(
     surface_data: "VmecSurfaceFieldData",
     *,
     digits: int = 4,
-    chunk_size: int = 1024,
+    chunk_size: int | str = "auto",
+    target_chunk_size: int | str = "auto",
     quad_nt: int | None = None,
     quad_np: int | None = None,
     precision=None,
@@ -690,13 +693,17 @@ def plasma_field_on_boundary(
         cfg = ExteriorFieldConfig(
             digits=int(digits),
             chunk_size=chunk_size,
-            target_chunk_size=8,
+            target_chunk_size=target_chunk_size,
             dtype="float64",
         )
         field = VirtualCasingExteriorField(surface_data, cfg)
     elif getattr(field, "surface_data", None) is not surface_data:
         raise ValueError("virtual_casing_field must be prepared from surface_data")
-    kwargs: dict[str, Any] = dict(digits=int(digits), chunk_size=int(chunk_size))
+    kwargs: dict[str, Any] = dict(
+        digits=int(digits),
+        chunk_size=chunk_size,
+        target_chunk_size=target_chunk_size,
+    )
     if quad_nt is not None:
         kwargs["quad_nt"] = int(quad_nt)
     if quad_np is not None:
@@ -963,7 +970,8 @@ class PlasmaVacuumInterface:
         *,
         p_edge: float = 0.0,
         digits: int = 4,
-        chunk_size: int = 1024,
+        chunk_size: int | str = "auto",
+        target_chunk_size: int | str = "auto",
         quad_nt: int | None = None,
         quad_np: int | None = None,
         precision=None,
@@ -986,6 +994,7 @@ class PlasmaVacuumInterface:
 
         B_plasma = plasma_field_on_boundary(
             surface_data, digits=digits, chunk_size=chunk_size,
+            target_chunk_size=target_chunk_size,
             quad_nt=quad_nt, quad_np=quad_np, precision=precision,
             virtual_casing_field=virtual_casing_field,
         )
@@ -1013,7 +1022,8 @@ class PlasmaVacuumInterface:
         s_index: int = -1,
         p_edge: float = 0.0,
         digits: int = 4,
-        chunk_size: int = 1024,
+        chunk_size: int | str = "auto",
+        target_chunk_size: int | str = "auto",
         quad_nt: int | None = None,
         quad_np: int | None = None,
     ) -> "PlasmaVacuumInterface":
@@ -1021,7 +1031,8 @@ class PlasmaVacuumInterface:
 
         sd = surface_field_data_from_wout(wout, nphi=nphi, ntheta=ntheta, s_index=s_index)
         return cls.from_surface_data(
-            sd, p_edge=p_edge, digits=digits, chunk_size=chunk_size, quad_nt=quad_nt, quad_np=quad_np
+            sd, p_edge=p_edge, digits=digits, chunk_size=chunk_size,
+            target_chunk_size=target_chunk_size, quad_nt=quad_nt, quad_np=quad_np,
         )
 
     @classmethod

@@ -172,7 +172,7 @@ def make_free_boundary_config(
     auto_gpu = None
     if (device == AUTO and solve_device is not None and jax.default_backend() == "gpu"
             and recommended_device(resolution) == "gpu"):
-        auto_gpu = jax.devices("gpu")[0]
+        auto_gpu = jax.local_devices(backend="gpu")[0]
     if solve_device is None and jax.default_backend() != "cpu":
         # The host solve runs inside a callback, under JAX's CPU default device,
         # while its cached runtime lives on the default device: name that device.
@@ -408,6 +408,10 @@ _FREE_HOT_CACHE: dict[FreeBoundaryImplicitConfig, Any] = {}
 _FREE_LAST_RESULT: dict[FreeBoundaryImplicitConfig, Any] = {}
 #: What :func:`_anchor_root` reported for the last solve (``None``: skipped).
 _FREE_LAST_ANCHOR: dict[FreeBoundaryImplicitConfig, Any] = {}
+#: The last anchor's preconditioner and its config, one entry only (block factors
+#: are large): the next trial's anchor of that config starts from it and rebuilds
+#: when GMRES says it is stale (``_ANCHOR_REFACTOR_KRYLOV``).
+_FREE_LAST_BULK: dict[FreeBoundaryImplicitConfig, Any] = {}
 
 
 def _mask_key(cfg: FreeBoundaryImplicitConfig) -> tuple:
@@ -562,7 +566,7 @@ def _host_solve_and_mask_impl(
         )
         _FREE_MASK_CACHE[key] = mask
 
-    # Released gauge entries (ntor = 0, lasym n = 0) have no equation at the
+    # Released gauge entries (ntor = 0) have no equation at the
     # root; hold them at the one reference, as the adjoint does.  The m=1
     # family proper comes from p (im._held).
     project = im._dof_projector(icfg, jax.tree.map(jnp.asarray, mask))
@@ -1144,14 +1148,13 @@ def _host_boundary_schur_adjoint(
     transpose operator.
     """
     icfg = cfg.implicit
-    field = cfg.field_from_parameters(field_parameters)
-    rt = dataclasses.replace(
-        im.runtime_from_params(params, icfg), rcon0=rcon0, zcon0=zcon0,
-        lfreeb=True, jmax=int(icfg.resolution.ns),
-        presf_ns_scale=_presf_ns_scale_traceable(
-            params, icfg.inp, int(icfg.resolution.ns)),
-    )
-    bsqvac = jax.lax.stop_gradient(cfg.vacuum_program.bsq(frozen, rt, field))
+    # The Schur columns come from NESTOR's dense edge response, which is its
+    # exact linearization at this root: a VMEC transpose per column instead
+    # of a NESTOR reverse sweep.  Reuse its primal ``bsqvac = response[0]``
+    # for the bulk blocks to avoid a redundant full NESTOR solve.
+    response = _edge_response(
+        cfg, params, field_parameters, frozen, rcon0, zcon0)
+    bsqvac = response[0]
     lower_blocks, diagonal, upper_blocks, row_scale, column_scale = (
         _frozen_bulk_blocks(params, field_parameters, frozen, rcon0, zcon0,
                             mask, z_star, bsqvac, cfg=cfg,
@@ -1160,14 +1163,9 @@ def _host_boundary_schur_adjoint(
     coupled_pullback = _prepare_transpose(
         z_star, params, field_parameters, frozen, rcon0, zcon0,
         residual=coupled_residual)
-    # The Schur columns come from NESTOR's dense edge response, which is its
-    # exact linearization at this root: a VMEC transpose per column instead
-    # of a NESTOR reverse sweep.  The answer is still certified on the exact
-    # coupled transpose below.
     edge_pullback = _prepare_response_transpose(
         z_star, params, field_parameters, frozen, rcon0, zcon0, mask,
-        _edge_response(cfg, params, field_parameters, frozen, rcon0, zcon0),
-        cfg=cfg, formulation="raw")
+        response, cfg=cfg, formulation="raw")
 
     dtype = rhs.R_cos.dtype
     packed_mask = np.asarray(_pack_state(mask, mask, cfg=cfg)[-1])
@@ -1492,7 +1490,9 @@ def _anchor_root(cfg, params, field_parameters, state, mask, rcon0, zcon0,
     preconditioner is the exact Jacobian where it is built: the block
     factors of the radial block tridiagonal at frozen vacuum pressure (the
     Schur adjoint's bulk operator) plus NESTOR's low-rank coupling through
-    the Woodbury identity (:func:`_anchor_coupling`).  It is rebuilt only
+    the Woodbury identity (:func:`_anchor_coupling`).  An anchor starts from
+    the previous anchor's preconditioner of the same configuration (lagged
+    preconditioning; Knoll & Keyes, J. Comput. Phys. 193, 2004) and rebuilds it only
     when GMRES says it has gone stale.  Steps are damped on
     Deuflhard's natural monotonicity test (the NLEQ-ERR strategy): the
     simplified correction ``J^-1 F(z + a dz)`` must be shorter than ``dz``.
@@ -1568,10 +1568,11 @@ def _anchor_root(cfg, params, field_parameters, state, mask, rcon0, zcon0,
 
     initial_response = _edge_response(
         cfg, params, field_parameters, state, rcon0, zcon0)
-    initial_bulk = bulk = factor(z, initial_response)
+    reused = _FREE_LAST_BULK.get(cfg)
+    initial_bulk = bulk = factor(z, initial_response) if reused is None else reused
     z0, force0 = z, raw(z)
     best_z, best = z, base
-    factorizations = 1
+    factorizations = int(reused is None)
     steps = krylov = attempts = 0
     # An attempt whose first step would start at or above the factor the
     # previous attempt's first step accepted retraces that attempt exactly
@@ -1599,6 +1600,15 @@ def _anchor_root(cfg, params, field_parameters, state, mask, rcon0, zcon0,
                 factorizations += 1
             newton, iterations, linear = correction(force, z, _ANCHOR_FORCING)
             krylov += iterations
+            if bulk is reused and iterations > _ANCHOR_REFACTOR_KRYLOV:
+                # The last trial's preconditioner is stale here: build this
+                # point's own and solve again, as without the reuse.
+                initial_bulk = bulk = factor(z, response)
+                factorizations += 1
+                newton, iterations, linear = correction(force, z, _ANCHOR_FORCING)
+                krylov += iterations
+            _FREE_LAST_BULK.clear()
+            _FREE_LAST_BULK[cfg] = bulk
             refactor = iterations > _ANCHOR_REFACTOR_KRYLOV
             level = float(jnp.linalg.norm(newton))
             step = _unpack_projected(newton, mask, cfg=cfg)
@@ -1921,8 +1931,8 @@ def _auto_placed(solve):
             return solve(params, field_parameters, _traced_config(cfg))
         if cfg.concrete is None or cfg in _GPU_EXHAUSTED:
             return solve(params, field_parameters, cfg)
-        try:
-            return solve(params, field_parameters, cfg.concrete)
+        try:  # results live where cfg.implicit says, beside runtime_from_params(.., cfg.implicit)
+            return jax.device_put(solve(params, field_parameters, cfg.concrete), cfg.implicit.device)
         except Exception as error:
             if not _exhausted(error, cfg, "solve"):
                 raise
@@ -1947,7 +1957,7 @@ def _traced_config(cfg):
                       "deadlocks; call the objective eagerly to keep the GPU.",
                       RuntimeWarning, stacklevel=4)
         cpu = dataclasses.replace(cfg, implicit=dataclasses.replace(
-            cfg.implicit, device=jax.devices("cpu")[0]))
+            cfg.implicit, device=jax.local_devices(backend="cpu")[0]))
         with im._concrete_build():
             _CPU_OF[cfg] = dataclasses.replace(cpu, vacuum_program=_vacuum_program(cpu))
     return _CPU_OF[cfg]

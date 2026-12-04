@@ -210,7 +210,9 @@ Symmetry and resolution
        mgrid's planes per period raises before iteration one
        (``mgrid_mod.f``'s ``ier_flag = 9``); ``NZETA = 0`` picks the smallest
        divisor at or above ``2*NTOR+4``, where VMEC2000 simply rejects (see
-       :func:`vmex.core.freeboundary.free_boundary_resolution`).
+       :func:`vmex.core.freeboundary.free_boundary_resolution`).  With
+       ``NTOR = 0`` and a one-plane mgrid VMEX solves at ``NZETA = 1`` and
+       warns when an explicit ``NZETA > 1`` is overridden; VMEC2000 rejects it.
 
 Multigrid ladder and stepping
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -566,12 +568,13 @@ uses this contract:
        or lambda scaling.
    * - ``GMRES``
      - deliberate divergence
-     - Exact JAX JVP of the preconditioned force, solved matrix-free by
-       restarted SOLVAX GMRES.  VMEC2000 assembles a block-tridiagonal
-       operator by finite differences.
+     - Block-tridiagonal Hessian assembled from exact JAX JVPs (VMEC2000
+       uses finite differences), preconditioning SOLVAX GMRES on the exact
+       JVP.  Fixed-boundary only: the Newton step holds the vacuum field
+       fixed, so with ``LFREEB = T`` the run warns and uses ``NONE``.
    * - ``CG``, ``GMRESR``, ``TFQMR``
-     - rejected when active
-     - Not aliases for VMEX GMRES.
+     - run on the ``GMRES`` path
+     - Same preconditioned step; a warning says so.
    * - any other string
      - rejected
      - Prevents a typo from selecting a solver.
@@ -759,7 +762,7 @@ test compares that derivative with finite differences.
    * - State-to-surface field data for virtual casing
      - partial
      - Traceable and vmex-native; ``LASYM=T`` raises.  The solver paths need
-       the optional ``virtual-casing-jax >= 0.0.8``.
+       the optional ``virtual-casing-jax >= 0.0.18``.
    * - Mgrid tabulation
      - partial
      - Differentiable in table values and current scale, not in the coil

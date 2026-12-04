@@ -6,8 +6,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vmex"
-version = "0.15.0"
-description = "JAX implementation of VMEC2000 with differentiable fixed-boundary and branch-local free-boundary research paths."
+version = "0.16.0"
+description = "Differentiable 3D MHD equilibrium solver and optimizer for fusion plasmas"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "Rogerio Jorge", email = "rogerio.jorge@wisc.edu"}]
@@ -53,7 +53,7 @@ dependencies = [
   # Boozer spectra and differentiable geometry, including asymmetric fields.
   "booz_xform_jax>=0.5.2",
   # Checked tridiagonal solves support broadcast bands and preserve pivot diagnostics.
-  "solvax>=0.36.2",
+  "solvax>=0.37.0",
 ]
 
 [project.scripts]
@@ -61,11 +61,11 @@ vmex = "vmex.core.cli:main"
 vmec = "vmex.core.cli:main"  # alias
 
 [project.urls]
-Homepage = "https://github.com/uwplasma/vmex"
+Homepage = "https://github.com/uwplasma/VMEX"
 Documentation = "https://vmex.readthedocs.io/en/latest/"
-Repository = "https://github.com/uwplasma/vmex"
-Issues = "https://github.com/uwplasma/vmex/issues"
-"Release notes" = "https://github.com/uwplasma/vmex/releases"
+Repository = "https://github.com/uwplasma/VMEX"
+Issues = "https://github.com/uwplasma/VMEX/issues"
+"Release notes" = "https://github.com/uwplasma/VMEX/releases"
 
 [project.optional-dependencies]
 optimizers = [
@@ -75,14 +75,15 @@ optimizers = [
 # Effective ripple through the independently validated NEO_JAX backend. It is
 # optional so the equilibrium solver and default installation remain slim.
 # 1.1.1 supplies rational-surface validity diagnostics for optimization screens;
-# 1.2.0 adds the differentiable bounce-integral effective ripple (neo_jax.effective_ripple_3_2).
+# 1.2.0 adds the differentiable bounce-integral effective ripple (neo_jax.effective_ripple_3_2);
+# 1.3.0 sizes the fast-ion well slots to the field (neo_jax.size_budget).
 neoclassical = [
-  "neo-jax>=1.2.0",
+  "neo-jax>=1.3.0",
   "dkx>=2.14.0",
 ]
 # Virtual-casing fields and adjoints with traced geometry isolated from host caches.
 freeb = [
-    "virtual-casing-jax>=0.0.17",
+    "virtual-casing-jax>=0.0.18",
 ]
 #
 # Gyrokinetic turbulence-proxy objectives (``vmex.core.turbulence``) via GKX,
@@ -100,10 +101,10 @@ turbulence = [
   "jax>=0.10.1",
   "jaxlib>=0.10.1",
 ]
-# Shear-Alfven continuum and global modes (``vmex --alfven``) via FAX (PyPI name
-# ``alfvex``). 1.2.0 has the local-gap ``fax.summary`` and ``fax.plot_summary``.
+# Shear-Alfven continuum and global modes (``vmex --alfven``) via ALFVEX (PyPI
+# ``alfvex``).
 alfven = [
-  "alfvex>=1.2.0",
+  "alfvex>=2.0.0",
   "matplotlib",
 ]
 # Coil geometry and VMEC/Boozer tracing, including fixed-step solver options.
@@ -165,7 +166,7 @@ markers = [
 # Coverage files from different runners (Linux and macOS paths) combine only
 # when the recorded paths are relative to the repository root.
 relative_files = true
-# virtual_casing.py requires the optional virtual-casing-jax >= 0.0.17
+# virtual_casing.py requires the optional virtual-casing-jax >= 0.0.18
 # extra (see [project.optional-dependencies]). Its FD-validated gradient
 # tests are importorskip-gated and skip in the dependency-minimal core CI,
 # so the module is excluded from the core >=95% coverage gate. It is

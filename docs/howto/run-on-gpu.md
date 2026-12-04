@@ -15,7 +15,9 @@ The defaults should cover most runs. They do the following:
   factor stay on CPU.
 - **GPU memory.** Allocated on demand, so several processes can share a GPU.
 - **Several GPUs.** A solve uses the first GPU unless you pass a `jax.Device`. VMEX does not shard one
-  solve across GPUs, and no multi-GPU speedup of one solve has been measured.
+  solve across GPUs, and no multi-GPU speedup of one solve has been measured. Independent cases
+  scale across GPUs with one `device=` per case, or with one process per GPU; under
+  `jax.distributed`, `"cpu"`, `"gpu"` and `"auto"` name the process's own devices.
 - **Ensembles and finite differences.** `workers=None` runs up to one thread per available CPU,
   honouring affinity and the scheduler's allocation.
 - **Jacobian chunks.** `jac_chunk_size="auto"` bounds memory and avoids compiling a second graph.
@@ -164,6 +166,17 @@ so VMEX leaves both out.
   iteration stays on the accelerator while the dense vacuum
   assembly/factor/solve is explicitly placed on CPU
   ({doc}`/explanation/nestor-vacuum`).
+
+## Single-stage coil and exterior-field costs
+
+The single-stage path evaluates three batched kernels besides the equilibrium:
+the coil Biot-Savart field on the boundary, the plasma's own field there by
+virtual casing, and the coil geometry penalties. Their memory controls:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `chunk_size`, `target_chunk_size` (`plan_vc_precision`, `plasma_field_on_boundary`, `PlasmaVacuumInterface`) | `"auto"` | `virtual_casing_jax` picks source and target blocks for the backend; pass integers to cap device memory |
+| `XLA_PYTHON_CLIENT_PREALLOCATE=false` | JAX preallocates | lets several processes share one GPU |
 
 ## Verify what you got
 

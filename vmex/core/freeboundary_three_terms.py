@@ -1169,7 +1169,7 @@ LM_BISECTIONS = 60       # bisections of log(damping) for the step of the radius
 
 
 def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, radius=None, fresh=False,
-                         slow_cost=LM_SLOW_COST):
+                         slow_cost=LM_SLOW_COST, refresh_gain=None, carry="last", geodesic=None):
     """Reused-Jacobian steps: trust-region Gauss-Newton steps on one fixed Jacobian ``J`` from ``x``.
 
     ``evaluate(x)`` returns ``(r, aux)``, or ``None`` where the solve fails.  Each step costs one evaluation.  These
@@ -1198,7 +1198,21 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
     fails is then the radius' fault, not the Jacobian's.  The carried radius is kept as it is.  Failed steps only
     shrink it, down to a predicted relative gain of ``ftol`` (``"radius"``).  The Gauss-Newton step of a nearly
     singular ``J`` is long in directions the rows barely see, so its length is no yardstick.  A short step that gains
-    what was predicted is not a slow one.  The radius returned is the last accepted step's.
+    what was predicted is not a slow one.  The radius returned is the last accepted step's (``carry="last"``) or the
+    longest one's (``carry="largest"``: a round that ends on a tiny accepted step does not hand the next Jacobian a
+    radius it must double back up from, one evaluation per doubling).
+
+    ``refresh_gain`` (off by default) ends a fresh round (``"refresh"``) at an accepted step that gained less than
+    that fraction of the round's first accepted gain: the Jacobian has stopped describing the rows, and a fresh one
+    (at 12 x 12, ~14 evaluations' cost) gains more than the shrinking steps on this one (a 12 x 12 profile: 7-11
+    evaluations a round spent for under 2% of its gain).
+
+    ``geodesic`` (off by default; Transtrum & Sethna's geodesic acceleration, ``alpha`` 0.75 is theirs) adds the
+    second-order correction of each step: one more evaluation at ``x + h v`` (``h = 0.1``) gives the rows' second
+    directional derivative along the step ``v``, ``r_vv = (2/h) ((r(x + h v) - r) / h - J v)``; its damped
+    Gauss-Newton solve is the acceleration ``a`` and the step taken is ``v + a / 2`` when ``2 |a| / |v| <= alpha``
+    (else ``v`` alone).  A fit along a narrow curved valley, where ``v`` alone leaves the valley past a short
+    length (12 x 12: gain ratios fall from 1 to 0.3 between steps of 3e-5 and 3e-4), then takes longer steps.
     """
     J = np.asarray(J)
     if not np.all(np.isfinite(J)):
@@ -1209,7 +1223,7 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
         U, sv, Vt = np.linalg.svd(J / norms, full_matrices=False)  # of the column-scaled Jacobian
     except np.linalg.LinAlgError as error:  # a rejected trial, not the end of the run
         raise RuntimeError(f"boundary Jacobian: {error}") from error
-    nfev, accepted, converged, slow, reason, last = 1, 0, False, 0, "max_nfev", None
+    nfev, accepted, converged, slow, reason, last, longest, first_gain = 1, 0, False, 0, "max_nfev", None, None, None
     started = time.perf_counter()
 
     def step(g, lam):
@@ -1241,6 +1255,19 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
             reason = "radius"
             break
         x_new = x + (Vt.T @ z) / norms
+        if geodesic is not None:  # the curvature of the rows along the step (one evaluation), as a correction
+            h = 0.1
+            probe = evaluate(x + h * (Vt.T @ z) / norms)
+            nfev += 1
+            if probe is not None and np.all(np.isfinite(probe[0])):
+                r_vv = (2.0 / h) * ((np.asarray(probe[0]) - r) / h - U @ (sv * z))
+                a = -(sv / (sv**2 + lam)) * (U.T @ r_vv)
+                if 2.0 * np.linalg.norm(a) <= float(geodesic) * max(length, 1e-300):
+                    z = z + 0.5 * a  # the gain ratio below then measures the corrected step on the same linear model
+                    x_new, length = x + (Vt.T @ z) / norms, np.linalg.norm(z)
+                    predicted = cost - 0.5 * (r @ r - g @ g + np.sum((g + sv * z) ** 2))
+            if nfev >= max_nfev:
+                break
         got = evaluate(x_new)
         nfev += 1
         cost_new = np.inf if got is None else 0.5 * got[0] @ got[0]
@@ -1270,11 +1297,18 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
             break
         if cost_new < cost and not slow:  # a slow step is not taken: a fit started where this one ends, ends there
             x, (r, aux), accepted, last = x_new, got, accepted + 1, length
+            longest = length if longest is None else max(longest, length)
             if cost - cost_new <= ftol * cost and rho > LM_POOR_GAIN:  # a small gain the linear model foresaw
                 converged, reason = True, "ftol"
+                break
+            gain = cost - cost_new
+            first_gain = gain if first_gain is None else first_gain
+            if refresh_gain is not None and fresh and accepted > 1 and gain < refresh_gain * first_gain:
+                reason = "refresh"  # this Jacobian's gains have run down: a fresh one is the cheaper way on
                 break
         if slow == LM_SLOW_STEPS:  # slow steps in a row: the Jacobian no longer describes the rows here
             reason = "stalled"
             break
+    kept = longest if carry == "largest" else last
     return dict(x=x, rows=r, aux=aux, nfev=nfev, accepted=accepted, converged=converged,
-                radius=last if fresh and last is not None else radius, reason=reason)
+                radius=kept if fresh and kept is not None else radius, reason=reason)

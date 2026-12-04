@@ -809,6 +809,9 @@ def parse_args(argv=None):
                         help="row weight of bootstrap equations inside ThreeTermsModel (default 100.0)")
     parser.add_argument("--boundary-ftol", type=float, help="override BOUNDARY_FTOL (default 1e-3)")
     parser.add_argument("--trial-gate", type=float, help="override ThreeTermsMethod.trial_gate (default 1e-2)")
+    parser.add_argument("--relabel-every", type=int, default=0,
+                        help="normal_subspace: fit every Fourier mode to the gauge-free root and move the gauge there "
+                        "every this many accepted steps (0: never; ThreeTermsMethod.relabel_every)")
     parser.add_argument("--label-weight", type=float, help="the label rows' weight (default: the labelling's, 3e-2 "
                         "for flat_arc; 0: no rows)")
     parser.add_argument("--label-normal-share", type=float, help="flat_arc: the normal-share cutoff of the held "
@@ -1206,6 +1209,8 @@ def method_from_args(args):
     if args.method == "gauss_newton":
         return vj.ThreeTermsMethod.gauss_newton(verbose=True)
     extra = {} if args.trial_gate is None else dict(trial_gate=args.trial_gate, seed_gate=min(1e-3, args.trial_gate))
+    if args.relabel_every:
+        extra["relabel_every"] = int(args.relabel_every)
     return vj.ThreeTermsMethod(verbose=True, trust_max=args.trust_max, shaping=shaping, **extra)
 
 

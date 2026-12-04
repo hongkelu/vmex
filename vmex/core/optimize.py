@@ -2264,7 +2264,8 @@ def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
         steps += result.accepted_steps
         for key in counts:
             counts[key] += int(getattr(result, key, 0) or 0)
-        if result.stop_reason != "equilibrium_trial_rejected" or not result.accepted_steps or steps >= budget:
+        if (result.stop_reason not in ("equilibrium_trial_rejected", "accepted_point_changed")
+                or not result.accepted_steps or steps >= budget):
             break
         x0 = result.x
     result.accepted_steps, result.nfev, result.njev = steps, counts["nfev"], counts["njev"]
@@ -2364,6 +2365,12 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
             accepted_value, current_gradient = problem.value_and_grad(x)
             accepted, accepted_steps = x.copy(), accepted_steps + 1
         accepted_gradient = np.asarray(current_gradient).copy()
+        if promote is not None and getattr(problem, "_restart_optimizer", False):
+            # the problem changed the accepted point's values (a re-label): SLSQP's own record of them is stale
+            problem._restart_optimizer = False
+            restart_after = True
+        else:
+            restart_after = False
         if callback is not None:
             try:
                 if set(inspect.signature(callback).parameters) == {"intermediate_result"}:
@@ -2375,6 +2382,8 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
                 raise _Stop("callback_stopped") from error
         if promote is not None and accepted_steps >= budget:
             raise _Stop("accepted_step_budget_reached")
+        if restart_after:
+            raise _Stop("accepted_point_changed")
 
     def fun(u):
         nonlocal nfev

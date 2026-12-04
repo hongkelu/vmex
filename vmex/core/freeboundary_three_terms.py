@@ -1020,7 +1020,7 @@ class ThreeTermsModel:
         # Boundary, bootstrap-current and extra directions each in a program of its own: one batch of every
         # direction can exhaust the GPU.
         groups = [jax.tree.map(lambda a: a[:nb], directions)] if nb else []
-        if self.bootstrap is not None:
+        if self.bootstrap is not None and np.size(x) > nb:  # none when a caller holds the current (a re-label)
             groups.append(jax.tree.map(lambda a: a[nb:], directions))
         n_coordinates = len(groups)
         if extra is not None:

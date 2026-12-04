@@ -360,3 +360,117 @@ def maybe_reset_gauge(problem, x) -> bool:
                  f"{res_new.normal:.2e}/{res_new.pressure:.2e}/{res_new.sheet_current:.2e}, "
                  f"label_ratio {lr_old:.2f}->{lr_new:.2f}, {time.time() - t0:.1f} s")
     return True
+
+
+def relabel(problem, x) -> bool:
+    """Re-label at an accepted point: fit every Fourier boundary mode (no label rows) from the accepted fit to the
+    gauge-free root of the design ``x``, and move the gauge's reference there (``d = 0``).
+
+    The gauge keeps a labelling the fit does not re-optimize, and at finite resolution that labelling sets part of
+    the interface truncation error: on a converged QA state (8 x 8) the gauged fit held B.n 1.55e-4 where the
+    gauge-free root of the same coils had 7.8e-5, with the physics rows within 1 %.  Re-labelling every
+    ``ThreeTermsMethod.relabel_every`` accepted steps gives each such point the gauge-free root, while trials stay
+    in the fast, smooth gauge.  Started from the accepted fit (the previous re-labelled boundary plus one step's
+    shape change), the fit needs far fewer evaluations than from a stale labelling.  It is kept if it lowers the fit
+    cost; the point's values then change by the labelling's truncation effect (logged).  A tightly converged fit is
+    stationary in every direction, so its Jacobian is taken directly; otherwise the point is polished in the new
+    basis first.  Returns ``True`` if the reference moved (the point is then rebased), else ``False``.
+    """
+    from .errors import TrialRejected, VmecError
+    from .freeboundary_three_terms_polish import cold_fit_in_rounds
+    from .optimize import _ess_scale
+
+    method, model = problem.method, problem.model
+    ns = getattr(model, "_normal_subspace", None)
+    if ns is None:
+        return False
+    t0 = time.time()
+    key = np.asarray(x, dtype=float).tobytes()
+    old_sol = problem._cache[key]
+    xj = jnp.asarray(x)
+    field, params = problem.field(xj), problem._params_at(xj)
+    res_old = model.boundary_residual(old_sol["state"], old_sol["params"], field)
+    cost_old = 0.5 * float(np.asarray(old_sol["rows"]) @ np.asarray(old_sol["rows"]))
+    saved = (model.with_boundary, model.coordinates, model.n_boundary,
+             model.x_scale.copy(), model.x0.copy(), model._normal_subspace)
+    nd_old, nb_full = ns["state"]["T"].shape[1], ns["nb_full"]
+    b_full = ns["to_b"](old_sol["x"])
+    rest = np.asarray(old_sol["x"], dtype=float)[nd_old:]
+    x_full = np.r_[b_full, rest]
+    ess_full = _ess_scale(model.fixed, model.max_mode, 1.2, vary_major_radius=True)
+    # With a self-consistent current in the fit, the full fit's Levenberg-Marquardt steps stalled far from the
+    # gauge-free root (B.n 1.34e-4 against 7.4e-5): the boundary alone is re-labelled, the current held at its
+    # accepted values, and the accepted point is then polished in the gauge (boundary and current) as a trial is.
+    boundary_only = bool(method.relabel_boundary_only) and rest.size > 0
+    fit = None
+    try:
+        model.n_boundary = nb_full
+        model._normal_subspace = None
+        model._last_linearize = model._linearization = model._radius = None
+        if boundary_only:
+            base, held = ns["base_with_boundary"], jnp.asarray(rest)
+            model.with_boundary = lambda p, z: base(p, jnp.concatenate([jnp.asarray(z)[:nb_full], held]))
+            model.x_scale, model.x0, start = ess_full, b_full.copy(), b_full.copy()
+        else:
+            model.with_boundary = ns["base_with_boundary"]
+            model.x_scale = np.r_[ess_full, saved[3][nd_old:]]
+            model.x0, start = x_full.copy(), x_full.copy()
+        fit = cold_fit_in_rounds(model, params, field, x0=start, ftol=method.relabel_ftol,
+                                 jacobian_ftol=method.relabel_ftol, max_nfev=method.relabel_max_nfev,
+                                 rounds=method.relabel_rounds, slow_cost=1.0 - method.relabel_ftol, log=problem._log)
+    except (VmecError, RuntimeError, np.linalg.LinAlgError, ValueError) as exc:
+        problem._log(f"[normal_subspace] re-label failed: {exc}")
+    finally:
+        (model.with_boundary, model.coordinates, model.n_boundary,
+         model.x_scale, model.x0, model._normal_subspace) = saved
+        model._last_linearize = model._linearization = model._radius = None
+    if fit is None:
+        return False
+    problem.stats["boundary_evaluations"] += int(fit.get("nfev", 0))
+    problem.stats["linearizations"] += int(fit.get("njev", 0))
+    cost_new = 0.5 * float(np.asarray(fit["rows"]) @ np.asarray(fit["rows"]))
+    if not (cost_new < cost_old and problem._fits(fit, field)):
+        problem._log(f"[normal_subspace] re-label kept the gauged fit (cost {cost_old:.4e} -> {cost_new:.4e})")
+        return False
+    st_new, mk_new, prm_new = fit["aux"]
+    res_new = model.boundary_residual(st_new, prm_new, field)
+    try:
+        ns["set_reference"](np.asarray(fit["x"], dtype=float)[:nb_full])
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
+        problem._log(f"[normal_subspace] re-label: no basis at the re-labelled boundary, kept the gauged fit: {error}")
+        return False
+    rest_new = rest if boundary_only else np.asarray(fit["x"], dtype=float)[nb_full:]
+    x_new = np.r_[np.zeros(model.n_boundary), rest_new]
+    values_old = np.asarray(old_sol["values"], dtype=float)
+    new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new,
+                   rows=np.asarray(model._rows(st_new, prm_new, field)),
+                   values=np.asarray(problem._rows(st_new, prm_new, xj)))
+    # a converged fit in every coordinate is stationary in the gauge's too: its Jacobian is taken directly
+    converged = fit.get("reason") == "ftol" and not boundary_only
+    _reset_solution(problem, key, new_sol, x_new, rebased=converged)
+    try:
+        problem._fit_jacobian(x, new_sol)
+        ok = bool(np.all(np.isfinite(np.asarray(new_sol["values"], dtype=float))))
+    except (VmecError, RuntimeError, TrialRejected) as exc:
+        problem._log(f"[normal_subspace] linearization after the re-label failed: {exc}")
+        ok = False
+    if not ok:
+        ns["set_reference"](b_full)
+        _reset_solution(problem, key, old_sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True)
+        problem._log("[normal_subspace] re-label reverted")
+        return False
+    problem._count("relabels")
+    dv = np.asarray(new_sol["values"], dtype=float) - values_old
+    # The optimizer holds the point's earlier values: a change it would read as a step's (above relabel_restart)
+    # makes it restart from the point (vmex.core.optimize.minimize), so its line search compares against these.
+    scale_v = np.maximum(np.abs(values_old), 1e-30)
+    if float(np.max(np.abs(dv) / scale_v)) > method.relabel_restart:
+        problem._restart_optimizer = True
+    problem._log(f"[normal_subspace] re-label step {problem.accepted_step}: B.n/p/K "
+                 f"{res_old.normal:.3e}/{res_old.pressure:.3e}/{res_old.sheet_current:.3e} -> "
+                 f"{res_new.normal:.3e}/{res_new.pressure:.3e}/{res_new.sheet_current:.3e}; objective "
+                 f"{values_old[0]:.6e} -> {new_sol['values'][0]:.6e}; largest row change "
+                 f"{float(np.max(np.abs(dv[1:]))) if dv.size > 1 else 0.0:.2e}; {fit.get('reason')}, "
+                 f"{fit.get('nfev')} evaluations, {fit.get('njev')} Jacobians, {time.time() - t0:.0f} s; "
+                 f"{_cut_message(ns)}")
+    return True

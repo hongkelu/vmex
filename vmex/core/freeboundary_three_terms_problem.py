@@ -106,6 +106,14 @@ class ThreeTermsMethod:
         ``trust_region``: the box on the scaled design step, between ``trust_min`` and ``trust_max``.
         ``shaping = (violation, box)``: the shaping phase's box while the constraint violation is at least
         ``violation`` (default ``(0.1, 3.0)``; ``None``: no shaping phase).  ``merit``, ``merit_relative``: the constraint-model test.
+    Gauge (``labelling="normal_subspace"``)
+        ``relabel_every``, ``relabel_ftol``, ``relabel_max_nfev``, ``relabel_rounds``: every ``relabel_every``
+        accepted steps (0: never) the accepted point is fitted in every Fourier mode to its gauge-free root and the
+        gauge moved there (:func:`~vmex.core.freeboundary_normal_subspace.relabel`).  ``relabel_boundary_only``:
+        with a self-consistent current the current is held during the re-label (the point is then polished).
+        ``relabel_restart``: a re-label that changes any value by more than this (relative) restarts SLSQP from the
+        point, whose line search would otherwise compare its trials with the values before the re-label.  ``gauge_reset_*``: the
+        earlier threshold-triggered full-mode refit (off by default).
     ``verbose``
         Log each trial's polish, gradient and step control (``print``).
     """
@@ -145,6 +153,12 @@ class ThreeTermsMethod:
     gauge_reset_residual: float | None = None
     gauge_reset_label_ratio: float | None = None
     gauge_reset_cooldown: int = 5
+    relabel_every: int = 0
+    relabel_ftol: float = 1e-8
+    relabel_max_nfev: int = 40
+    relabel_rounds: int = 30
+    relabel_boundary_only: bool = True
+    relabel_restart: float = 1e-5
     verbose: bool = False
 
     def __post_init__(self) -> None:
@@ -371,7 +385,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         # Every key the class writes (the class docstring describes them).
         self.stats = dict(trials=0, failed=0, rejection_reasons={}, boundary_evaluations=0, linearizations=0,
                           fit_ftol=0, fit_stalled=0, fit_radius=0, fit_max_nfev=0, fit_as_saved=0,
-                          label_directions=0, label_sets=0, gauge_resets=0,
+                          label_directions=0, label_sets=0, gauge_resets=0, relabels=0,
                           polish_rounds=0, polish_capped=0, polish_gain=0.0)
         self.accepted = None  # no accepted point during the seed solve
         if self._solve(x0) is None:
@@ -734,6 +748,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self.accepted, self.accepted_step = _AcceptedPoint(x.copy()), self.accepted_step + 1
         self._cache = {key: self._cache[key]}
         if self.model.normal_subspace:
+            every = int(self.method.relabel_every)
+            if every > 0 and self.accepted_step % every == 0 and _normal_subspace.relabel(self, x):
+                return  # re-labelled: the reference is the gauge-free root, the point already rebased
             if not _normal_subspace.maybe_reset_gauge(self, x):
                 _normal_subspace.rebase(self, x)
 

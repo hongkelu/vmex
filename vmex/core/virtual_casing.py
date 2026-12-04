@@ -717,7 +717,7 @@ def plasma_field_on_boundary(
     return field._vc.compute_internal_B(field.B_total, **kwargs)
 
 
-def _internal_B_one_pass(vcj, B0, *, digits, chunk_size, quad_nt=None, quad_np=None, precision=None):
+def _internal_B_one_pass(vcj, B0, *, digits, chunk_size, target_chunk_size="auto", quad_nt=None, quad_np=None, precision=None):
     """``VirtualCasingJAX.compute_internal_B`` with ``n x B`` and ``B.n`` in one singular evaluation.
 
     The package evaluates the two single-layer gradients in two passes over the same source-target
@@ -736,7 +736,7 @@ def _internal_B_one_pass(vcj, B0, *, digits, chunk_size, quad_nt=None, quad_np=N
     if patch_dim0 is None or patch_idx is None:
         patch_dim0, patch_idx = vcj._get_patch_idx(setup, digits)
     nsrc, ntrg = setup.quad_nt * setup.quad_np, vcj.trg_nt * vcj.trg_np
-    chunk_size, target_chunk_size = vcj._resolve_chunk_sizes("b", chunk_size, "auto", nsrc=nsrc, ntrg=ntrg)
+    chunk_size, target_chunk_size = vcj._resolve_chunk_sizes("b", chunk_size, target_chunk_size, nsrc=nsrc, ntrg=ntrg)
     dtheta = (math.pi * (1.0 / (vcj.nfp * vcj.trg_nt * 2) - 1.0 / (vcj.nfp * vcj.src_nt * 2))
               if vcj.half_period else 0.0)
     B0 = complete_vec_field(jnp.asarray(B0).reshape((3, vcj.src_nt, vcj.src_np)), False, vcj.half_period, vcj.nfp,

@@ -91,6 +91,41 @@ def test_trust_region_shaping_and_constraint_model():
     assert strict.model_violated([0.0, 0.01], [1.0, -0.08], np.zeros(2), np.ones(2), near) is not None
 
 
+def test_curvature_memo_rotates_converging_and_drops_while_shaping():
+    """The weak-subspace curvature memo is rotated into a new normal-subspace basis that moved little, dropped where
+    it moved (projection leak), and dropped while the trust region is shaping, at the last linearized point or the new
+    one."""
+    from types import SimpleNamespace
+
+    from vmex.core.freeboundary_normal_subspace import _rotate_curvature_memo
+
+    rng = np.random.default_rng(0)
+    Q_old, _ = np.linalg.qr(rng.standard_normal((12, 5)))
+    tilt, _ = np.linalg.qr(np.eye(5) + 1e-3 * rng.standard_normal((5, 5)))
+    Q_new = Q_old @ tilt  # the same subspace, a slightly rotated basis
+    memo = (rng.standard_normal((6, 3)), rng.standard_normal((6, 3)), rng.standard_normal((3, 4)))
+    trust = TrustRegion(ThreeTermsMethod(shaping=(0.1, 3.0)))
+    trust.record_bounds([0.0], [np.inf], [1.0])
+    converging, shaping = np.array([1.0, -0.05]), np.array([1.0, -0.5])  # violation 0.05 < 0.1 <= 0.5
+
+    def problem(linear_values):
+        return SimpleNamespace(_curvature_memo=memo, _trust=trust, _linear=dict(values=linear_values))
+
+    p = problem(converging)
+    assert _rotate_curvature_memo(p, Q_old, Q_new, values=converging)
+    np.testing.assert_allclose(Q_new @ p._curvature_memo[0][:5], Q_old @ memo[0][:5], atol=1e-12)
+    np.testing.assert_array_equal(p._curvature_memo[2], memo[2])
+    p = problem(converging)
+    assert not _rotate_curvature_memo(p, Q_old, np.linalg.qr(rng.standard_normal((12, 5)))[0], values=converging)
+    assert p._curvature_memo is None  # the subspace moved
+    for last, new in ((shaping, converging), (converging, shaping)):
+        p = problem(last)
+        assert not _rotate_curvature_memo(p, Q_old, Q_new, values=new)
+        assert p._curvature_memo is None  # shaping at either point: the next gradient measures it
+    p = SimpleNamespace(_curvature_memo=memo, _trust=None, _linear=None)  # no trust region: never shaping
+    assert _rotate_curvature_memo(p, Q_old, Q_new, values=shaping)
+
+
 def test_weak_subspace_and_low_rank_hessian():
     """The weak directions are the scaled Jacobian's small singular directions at unit ESS length, and the
     low-rank Hessian is exact when the measured curvature lies in their span."""
@@ -205,6 +240,37 @@ def test_normal_subspace_rebase_keeps_the_values_and_gradient_matches():
     np.testing.assert_allclose(model._normal_subspace["to_b"](sol["x"]), boundary, rtol=1e-14, atol=1e-14)
     _, grad_after = problem.value_and_grad(x)  # re-linearized directly in the new coordinates (rotated curvature)
     np.testing.assert_allclose(np.r_[problem.fun(x), problem.constraint_values(x)], values, rtol=1e-8)
+    fd_after = (problem.fun(x + h) - problem.fun(x - h)) / (2 * h)
+    np.testing.assert_allclose(grad_after, fd_after, rtol=5e-3)
+    problem.close()
+
+
+@needs_vc
+@pytest.mark.full
+def test_normal_subspace_relabel_keeps_the_curvature_and_gradient_matches():
+    """A re-label at an accepted point (``relabel_every=1``) rotates the earlier gradient's weak-subspace curvature
+    into the re-labelled basis, as a rebase does, so ``curvature_every`` still applies; the next gradient, on that
+    curvature, matches re-solved differences."""
+    problem = _problem(config=vj.ThreeTermsConfig(labelling="normal_subspace", **SMALL),
+                       method=ThreeTermsMethod(trust_region=False, gauge_reset_residual=None,
+                                               gauge_reset_label_ratio=None, relabel_every=1),
+                       boundary_ftol=1e-8)
+    model = problem.model
+    x0 = problem.x0
+    problem.value_and_grad(x0)  # measures the curvature
+    assert problem._curvature_memo is not None and problem.stats.get("curvature_evaluations", 0) > 0
+    h = 2e-3
+    x = x0 + h
+    problem.fun(x)
+    problem.accept_x(x)
+    assert problem.stats["relabels"] == 1
+    sol = problem._cache[x.tobytes()]
+    np.testing.assert_allclose(sol["x"][:model.n_boundary], 0.0, atol=0.0)  # the reference is the re-labelled root
+    assert problem._curvature_memo is not None  # rotated, not dropped
+    assert problem._curvature_count % problem.method.curvature_every  # the next gradient may reuse it
+    probes = problem.stats["curvature_evaluations"]
+    _, grad_after = problem.value_and_grad(x)
+    assert problem.stats["curvature_evaluations"] == probes  # the rotated curvature: no new probes
     fd_after = (problem.fun(x + h) - problem.fun(x - h)) / (2 * h)
     np.testing.assert_allclose(grad_after, fd_after, rtol=5e-3)
     problem.close()

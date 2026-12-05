@@ -181,11 +181,27 @@ def _reset_solution(problem, key, sol, x_new, *, rebased=False, keep_curvature=F
     problem._build_coordinates()
 
 
-def _rotate_curvature_memo(problem, Q_old, Q_new, max_leak=0.05):
+def _shaping(problem, values=None):
+    """Whether the trust region's shaping phase holds at the last linearized point or at the point of ``values``
+    (the accepted point's values, constraint rows after the objective)."""
+    trust = getattr(problem, "_trust", None)
+    if trust is None or trust.shaping is None:
+        return False
+    linear = getattr(problem, "_linear", None)
+    rows = ([] if linear is None else [linear["values"]]) + ([] if values is None else [values])
+    return any((v := trust.violation(r)) is not None and v >= trust.shaping[0] for r in rows)
+
+
+def _rotate_curvature_memo(problem, Q_old, Q_new, max_leak=0.05, values=None):
     """Rotate cached weak-subspace curvature ``(W, SW, GW)`` from ``Q_old`` into ``Q_new`` when the normal
-    subspace moved little (projection leak <= ``max_leak``); otherwise drop it so fresh probes are taken."""
+    subspace moved little (projection leak <= ``max_leak``); otherwise drop it so fresh probes are taken.
+
+    Dropped too while the trust region is shaping, at the last linearized point or at the new point (``values``):
+    a far start's shaping steps move the boundary too far for an earlier point's curvature to stand for this one's,
+    so the curvature is measured at every shaping step and reused (``curvature_every``) once the run converges."""
     memo = getattr(problem, "_curvature_memo", None)
-    if memo is None or Q_old is None or Q_new is None or Q_old.shape != Q_new.shape:
+    if (memo is None or Q_old is None or Q_new is None or Q_old.shape != Q_new.shape
+            or _shaping(problem, values)):
         problem._curvature_memo = None
         return False
     W, SW, GW = memo
@@ -239,7 +255,7 @@ def rebase(problem, x):
         # set_reference changes nothing before its basis exists, so the old reference and coordinates stand
         problem._log(f"[normal_subspace] rebase skipped, the old reference kept: {error}")
         return
-    kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"))
+    kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"), values=sol.get("values"))
     _reset_solution(problem, key, sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True, keep_curvature=kept)
     if model.n_boundary != nd_old:
         problem._log(f"[normal_subspace] rebase: shape coordinates {nd_old} -> {model.n_boundary}; "
@@ -406,7 +422,9 @@ def relabel(problem, x) -> bool:
     shape change), the fit needs far fewer evaluations than from a stale labelling.  It is kept if it lowers the fit
     cost; the point's values then change by the labelling's truncation effect (logged).  A tightly converged fit is
     stationary in every direction, so its Jacobian is taken directly; otherwise the point is polished in the new
-    basis first.  Returns ``True`` if the reference moved (the point is then rebased), else ``False``.
+    basis first.  The earlier gradient's weak-subspace curvature is rotated into the new basis as :func:`rebase` does
+    (dropped where the subspace moved), so ``ThreeTermsMethod.curvature_every`` applies across re-labels.  Returns
+    ``True`` if the reference moved (the point is then rebased), else ``False``.
     """
     from .errors import TrialRejected, VmecError
     from .freeboundary_three_terms_polish import cold_fit_in_rounds
@@ -482,6 +500,11 @@ def relabel(problem, x) -> bool:
         problem._log(f"[normal_subspace] re-label: the re-labelled point has no values, kept the gauged fit: "
                      f"{str(error)[:200]}")
         return False
+    # The weak-subspace curvature of an earlier gradient, in the basis before the reference moves.  Without it every
+    # re-labelled point (relabel_every 1: every accepted step) re-measured the curvature, its 128 probes 470 s of a
+    # 12 x 12 step's 690-885 s, and curvature_every never applied.  Rotated into the new basis as rebase() does: a
+    # warm re-label moves the boundary little, and the memo is dropped where the subspace moved (projection leak).
+    memo_old, Q_old = problem._curvature_memo, ns["state"].get("Q")
     try:
         ns["set_reference"](np.asarray(fit["x"], dtype=float)[:nb_full])
     except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
@@ -493,7 +516,8 @@ def relabel(problem, x) -> bool:
     new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new, rows=rows_new, values=values_new)
     # a converged fit in every coordinate is stationary in the gauge's too: its Jacobian is taken directly
     converged = fit.get("reason") == "ftol" and not boundary_only
-    _reset_solution(problem, key, new_sol, x_new, rebased=converged)
+    kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"), values=values_new)
+    _reset_solution(problem, key, new_sol, x_new, rebased=converged, keep_curvature=kept)
     try:
         problem._fit_jacobian(x, new_sol)
         ok = bool(np.all(np.isfinite(np.asarray(new_sol["values"], dtype=float))))
@@ -502,7 +526,10 @@ def relabel(problem, x) -> bool:
         ok = False
     if not ok:
         ns["set_reference"](b_full)
-        _reset_solution(problem, key, old_sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True)
+        problem._curvature_memo = memo_old  # the memo of the old basis, rotated to the restored point's as rebase does
+        kept = _rotate_curvature_memo(problem, Q_old, ns["state"].get("Q"), values=old_sol.get("values"))
+        _reset_solution(problem, key, old_sol, np.r_[np.zeros(model.n_boundary), rest], rebased=True,
+                        keep_curvature=kept)
         problem._log("[normal_subspace] re-label reverted")
         return False
     problem._count("relabels")
@@ -518,5 +545,6 @@ def relabel(problem, x) -> bool:
                  f"{values_old[0]:.6e} -> {new_sol['values'][0]:.6e}; largest row change "
                  f"{float(np.max(np.abs(dv[1:]))) if dv.size > 1 else 0.0:.2e}; {fit.get('reason')}, "
                  f"{fit.get('nfev')} evaluations, {fit.get('njev')} Jacobians, {time.time() - t0:.0f} s; "
-                 f"{_cut_message(ns)}")
+                 f"{_cut_message(ns)}; curvature "
+                 f"{'kept' if kept else 'not kept (shaping)' if _shaping(problem, values_new) else 'not kept'}")
     return True

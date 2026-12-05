@@ -2046,6 +2046,14 @@ _BANDS_REUSE_TOL = 1.0e-2
 #: preconditioned a 12 x 12 stored-bands pullback to an adjoint residual of 1e4.
 REFINEMENT_BANDS_REUSE_TOL: float | None = None
 
+#: With this set, the refinement's own steps (only those) also reuse a nearby boundary's factorization, within
+#: :data:`REFINEMENT_BANDS_REUSE_TOL` of the masked state.  It is only a preconditioner there: the refinement is
+#: certified on the exact operator, so a stale factorization costs Krylov iterations, not accuracy.  Every exact
+#: consumer (the three-term model's linearization and stored bands, hence its pullbacks) asks for the factorization
+#: at its own state and drops any other.  A free-boundary evaluation at 12 x 12 on 51 surfaces spent 1.57 of its
+#: 1.75 s refactoring for a trial boundary 1e-5 to 1e-3 from the last.  Process-wide (``ThreeTermsMethod.refine_reuse_across``).
+REFINEMENT_REUSE_ACROSS_BOUNDARIES: bool = False
+
 #: Relative residual the Jacobian's backsolve iterates to on supplied bands.
 _STALE_BANDS_RTOL = 1.0e-12
 
@@ -2124,7 +2132,8 @@ def _block_bands(cfg: ImplicitConfig, params: ImplicitParams,
         jax.tree.leaves(arguments[0]), jax.tree.leaves(arguments[3]))])
     hit = _LAST_BANDS.get(cfg)
     tol = _BANDS_REUSE_TOL if z is None else REFINEMENT_BANDS_REUSE_TOL
-    if tol is not None and hit is not None and hit[0] == key and (
+    same = hit is not None and (hit[0] == key or (z is not None and REFINEMENT_REUSE_ACROSS_BOUNDARIES))
+    if tol is not None and same and (
             zp.shape == hit[1].shape and np.linalg.norm(zp - hit[1]) <= tol * np.linalg.norm(zp)):
         _count(cfg, block_bands_reused=1)
         return hit[2]

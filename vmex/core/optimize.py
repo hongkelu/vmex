@@ -2341,6 +2341,13 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
     accepted = start.copy()
     value, gradient = problem.value_and_grad(accepted)
     accepted_value, accepted_gradient = value, np.asarray(gradient).copy()
+    trust = getattr(problem, "trust_bounds", None)
+    trust = None if trust is None else trust()
+    if trust is not None:  # the problem's trust box around its accepted point (at its linearization, just made)
+        lo, hi = ((np.asarray(b, dtype=float) - start) / scales for b in trust)
+        if bounds is not None:
+            lo, hi = np.maximum(lo, np.asarray(bounds.lb, dtype=float)), np.minimum(hi, np.asarray(bounds.ub, dtype=float))
+        bounds = Bounds(lo, hi)
     accepted_steps = 0
     nfev, njev = 1, 1
     if promote is not None and budget == 0:

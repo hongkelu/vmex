@@ -97,6 +97,11 @@ class ThreeTermsMethod:
         ``refine_reuse``: the certification of a trial's equilibrium reuses the last factorization of the same
         boundary while its state moved by less than this, relative (sets
         :data:`vmex.core.implicit.REFINEMENT_BANDS_REUSE_TOL`, process-wide; ``None`` refactors every step).
+        ``refine_reuse_across``: that reuse extends to a nearby boundary's factorization
+        (:data:`vmex.core.implicit.REFINEMENT_REUSE_ACROSS_BOUNDARIES`; on by default): a fit's evaluations then
+        refine on the last factorization by Krylov steps (12 x 12 ns51: 0.3-0.4 s against 1.75 s), and the fit's
+        Jacobians still factor at their own state.  A full 81-Jacobian fit of opt1 took 2.0 h against 2.9 h, to the
+        same point (objective 1.0556e-4 against 1.0557e-4, B.n 2.37e-5 against 2.41e-5).
         ``trial_cost_limit``: a trial's fit on the anchor's Jacobian that ends above this multiple of the anchor's
         cost is not near the anchor and continues on a fresh Jacobian.  ``trial_near_seed``: a trial's equilibria
         are seeded from the anchor's certified state; the model's own seed is its latest linearization's and the
@@ -106,14 +111,26 @@ class ThreeTermsMethod:
         ``trust_region``: the box on the scaled design step, between ``trust_min`` and ``trust_max``.
         ``shaping = (violation, box)``: the shaping phase's box while the constraint violation is at least
         ``violation`` (default ``(0.1, 3.0)``; ``None``: no shaping phase).  ``merit``, ``merit_relative``: the constraint-model test.
+        ``box_bounds``: hand SLSQP the box as bounds on its step (:meth:`ThreeTermsFreeBoundaryProblem.trust_bounds`),
+        restarting it after each accepted step around the new point: ``"shaping"`` during the shaping phase,
+        ``"always"`` throughout, ``None`` (default) never.  Without them SLSQP proposes the step its linearized
+        constraints ask for (a tokamak start's vacuum-iota floor: 3 to 80 boxes), the box rejects it unsolved, and
+        SLSQP's line search cuts it tenfold until inside: the accepted step was a hundredth of the proposal, 0.03 to
+        0.08 inside a 0.25 box.  A restart drops SLSQP's quasi-Newton Hessian.  From a tokamak start (8 x 8 ns51)
+        the bounds took full 0.25 steps, vacuum iota 0.0002 -> 0.044 -> 0.052 -> 0.236, but lost the free boundary
+        and Mercier stability by step 3 (B.n 2.9e-3, DMerc -2.7); at the default shaping box (3.0) they gained
+        nothing over no bounds (0.030/0.066 against 0.021/0.067 in two steps): off by default.
     Gauge (``labelling="normal_subspace"``)
         ``relabel_every``, ``relabel_ftol``, ``relabel_max_nfev``, ``relabel_rounds``: every ``relabel_every``
         accepted steps (0: never) the accepted point is fitted in every Fourier mode to its gauge-free root and the
         gauge moved there (:func:`~vmex.core.freeboundary_normal_subspace.relabel`).  ``relabel_boundary_only``:
         with a self-consistent current the current is held during the re-label (the point is then polished).
         ``relabel_restart``: a re-label that changes any value by more than this (relative) restarts SLSQP from the
-        point, whose line search would otherwise compare its trials with the values before the re-label.  ``gauge_reset_*``: the
-        earlier threshold-triggered full-mode refit (off by default).
+        point, whose line search would otherwise compare its trials with the values before the re-label.  The
+        re-label runs to the converged checks' standard (80 rounds of 40 evaluations at most, ``relabel_ftol``): its
+        values keep moving as long as its cost falls (12 x 12 ns51, opt1: the objective rose 3.7 % in the last
+        2.5 h of a 3 h fit; a cc run's four re-labels moved it 56 %), so every accepted point is a converged one.
+        ``gauge_reset_*``: the earlier threshold-triggered full-mode refit (off by default).
     ``verbose``
         Log each trial's polish, gradient and step control (``print``).
     """
@@ -144,6 +161,7 @@ class ThreeTermsMethod:
     trial_cost_limit: float = 4.0
     trial_near_seed: bool = True
     refine_reuse: float | None = 1e-2
+    refine_reuse_across: bool = True
     trust_region: bool = True
     trust_min: float = 1e-2
     trust_max: float = 0.25
@@ -156,9 +174,10 @@ class ThreeTermsMethod:
     relabel_every: int = 0
     relabel_ftol: float = 1e-8
     relabel_max_nfev: int = 40
-    relabel_rounds: int = 30
+    relabel_rounds: int = 80
     relabel_boundary_only: bool = True
     relabel_restart: float = 1e-5
+    box_bounds: str | None = None
     verbose: bool = False
 
     def __post_init__(self) -> None:
@@ -172,13 +191,16 @@ class ThreeTermsMethod:
             raise ValueError("0 < trust_min <= trust_max required")
         if self.shaping is not None and not (len(self.shaping) == 2 and min(self.shaping) > 0.0):
             raise ValueError("shaping must be None or (violation, box), both positive")
+        if self.box_bounds not in (None, "shaping", "always"):
+            raise ValueError(f"box_bounds must be None, 'shaping' or 'always', got {self.box_bounds!r}")
 
     @classmethod
     def gauss_newton(cls, **changes) -> "ThreeTermsMethod":
         """The earlier method: Gauss-Newton polish and gradient, SciPy's cold fit, no step control, no reuse of the
         certification's factorizations."""
         return replace(cls(gradient="gauss_newton", polish="gauss_newton", cold_fit="trust_region",
-                           trial_near_seed=False, refine_reuse=None, trust_region=False, merit=0.0), **changes)
+                           trial_near_seed=False, refine_reuse=None, refine_reuse_across=False,
+                           trust_region=False, merit=0.0), **changes)
 
 
 def _nonlinear_constraint(values, jacobian, lower, upper, scales):
@@ -301,6 +323,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self.model = model
         self.method = ThreeTermsMethod() if method is None else method
         im.REFINEMENT_BANDS_REUSE_TOL = self.method.refine_reuse
+        im.REFINEMENT_REUSE_ACROSS_BOUNDARIES = bool(self.method.refine_reuse_across)
         self._gate = self.method.seed_gate  # the hybrid polish's boundary-error gate: the seed's, then the trials'
         self._trust = TrustRegion(self.method) if self.method.trust_region else None
         self._linear = None  # the last linearization: x, values, scaled gradients, valley noise
@@ -724,6 +747,22 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             self._trust.record_bounds(lower, upper, scales)
         return _nonlinear_constraint(self.constraint_values, self.constraint_jac, lower, upper, scales)
 
+    def _box_bounds_active(self):
+        """Whether the box goes to SLSQP as bounds now (``method.box_bounds``, at the accepted point's linearization)."""
+        mode = self.method.box_bounds
+        if mode is None or self._trust is None:
+            return False
+        return mode == "always" or self._trust.shaping_now(self._linear)
+
+    def trust_bounds(self):
+        """``(lower, upper)``: the trust box around the accepted point in the design's units, as SLSQP bounds on its
+        step (``method.box_bounds``; slightly inside the box, which tests ``<=``), or ``None`` when not in use."""
+        if self.accepted is None or not self._box_bounds_active():
+            return None
+        x, scales = self.accepted.parameters, np.asarray(self.scales, dtype=float)
+        box = self._trust.box(self._linear, self._log) * (1.0 - 1e-9)
+        return x - box * scales, x + box * scales
+
     def accept_x(self, x):
         """Promote an evaluated point after the optimizer accepts it and drop the other trials.
 
@@ -744,6 +783,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             self._trust.accepted_step(before, x, None if previous is None else float(previous["values"][0]),
                                       float(self._cache[key]["values"][0]), np.asarray(self.scales, dtype=float),
                                       self._linear, self._log)
+        if self._box_bounds_active():
+            self._restart_optimizer = True  # SLSQP's bounds are the box around the accepted point: renew them
         if self.model.labelling == "flat_arc":
             self._set_label_rows(x)
         self.accepted, self.accepted_step = _AcceptedPoint(x.copy()), self.accepted_step + 1

@@ -25,6 +25,7 @@ import time
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
 
 #: ``True`` restores the earlier fixed count of kept directions (``nb - n_tang``) instead of the normal-share cut
@@ -470,7 +471,17 @@ def relabel(problem, x) -> bool:
         problem._log(f"[normal_subspace] re-label kept the gauged fit (cost {cost_old:.4e} -> {cost_new:.4e})")
         return False
     st_new, mk_new, prm_new = fit["aux"]
-    res_new = model.boundary_residual(st_new, prm_new, field)
+    # The re-labelled point's rows and values before the reference moves: a fit that ended far from a root (a tokamak
+    # start's 2.6-box step, cost 3.5e-5) can leave a state whose values' own equilibrium solve fails, which must keep
+    # the gauged fit rather than end the run.
+    try:
+        res_new = model.boundary_residual(st_new, prm_new, field)
+        rows_new = np.asarray(model._rows(st_new, prm_new, field))
+        values_new = np.asarray(problem._rows(st_new, prm_new, xj))
+    except (VmecError, RuntimeError, jax.errors.JaxRuntimeError, FloatingPointError) as error:
+        problem._log(f"[normal_subspace] re-label: the re-labelled point has no values, kept the gauged fit: "
+                     f"{str(error)[:200]}")
+        return False
     try:
         ns["set_reference"](np.asarray(fit["x"], dtype=float)[:nb_full])
     except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
@@ -479,9 +490,7 @@ def relabel(problem, x) -> bool:
     rest_new = rest if boundary_only else np.asarray(fit["x"], dtype=float)[nb_full:]
     x_new = np.r_[np.zeros(model.n_boundary), rest_new]
     values_old = np.asarray(old_sol["values"], dtype=float)
-    new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new,
-                   rows=np.asarray(model._rows(st_new, prm_new, field)),
-                   values=np.asarray(problem._rows(st_new, prm_new, xj)))
+    new_sol = dict(fit, x=x_new, state=st_new, mask=mk_new, params=prm_new, rows=rows_new, values=values_new)
     # a converged fit in every coordinate is stationary in the gauge's too: its Jacobian is taken directly
     converged = fit.get("reason") == "ftol" and not boundary_only
     _reset_solution(problem, key, new_sol, x_new, rebased=converged)

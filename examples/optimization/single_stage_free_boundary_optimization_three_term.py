@@ -143,6 +143,8 @@ CHUNK = 4                          # Jacobian columns per batch (memory)
 BOUNDARY_FTOL = 1e-3               # relative cost change at which a trial's boundary steps stop
 BOUNDARY_MAX_RESIDUAL = 1e-3       # largest interface RMS (B.n, pressure balance or K, over |B|) of a solved trial:
 #                                    a trial above it is rejected (a 2.6-box shaping step was accepted at B.n 2.2e-2)
+START_MAX_RESIDUAL = 0.05          # the same for a restart's saved boundary, polished rather than re-fitted (on a finer
+#                                    grid it starts above the trials' cap; a 20 x 20 cold fit does not fit a 32 GB GPU)
 OPTIMIZER_FTOL = 1e-10
 KKT_ACTIVE = 1e-3                  # step log: a scaled constraint row this close to its bound counts as active
 PHIEDGE_STEP = 0.05                # coordinate scale of the relative PHIEDGE change
@@ -1241,6 +1243,7 @@ def build_problem(args, inp, chart, target, rows, profiles, regrid, normal_field
                                    fixed_boundary=args.fixed_boundary),
         method=method_from_args(args),
         boundary_ftol=BOUNDARY_FTOL, boundary_max_residual=None if args.fixed_boundary else BOUNDARY_MAX_RESIDUAL,
+        boundary_start_max_residual=None if args.fixed_boundary else START_MAX_RESIDUAL,
         # a restart resumes at its saved state, or on another radial grid at its saved deck
         boundary_start=(None if args.restart is None else restart_input(args.restart) if regrid
                         else args.restart / "wout.nc"))

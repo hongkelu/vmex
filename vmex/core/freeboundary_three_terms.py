@@ -52,6 +52,7 @@ to the least packaged:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import functools
 import hashlib
 import time
 from typing import Any, NamedTuple
@@ -86,6 +87,10 @@ def _fingerprint(*trees) -> str:
     for leaf in jax.tree.leaves(trees):
         digest.update(np.asarray(leaf).tobytes())
     return digest.hexdigest()
+
+
+#: Columns of a large system's Jacobian solved and pushed at a time (ThreeTermsModel.linearize).
+_LARGE_TANGENT_SLICE = 256
 
 
 def _interface_terms(inp, state, external_field, *, runtime, nphi, ntheta, digits, precision, p_edge):
@@ -792,8 +797,8 @@ class ThreeTermsModel:
                 certify_rtol=float(cfg.jacobian_adjoint_tol), certify_maxiter=int(cfg.jacobian_adjoint_maxiter),
                 bands=bands)[0]
 
-        def push(fun, state, mask, params, dz_batch, params_batch):
-            """Columns of ``fun(state, params)`` along the stacked responses, ``chunk`` at a time.
+        def push(fun, state, mask, params, dz_batch, params_batch, batch_size):
+            """Columns of ``fun(state, params)`` along the stacked responses, ``batch_size`` at a time.
 
             As upstream's implicit Jacobian: the state of a column is assembled from its projected response and
             its parameters inside the map, so no batch of full states is ever built.
@@ -805,7 +810,7 @@ class ThreeTermsModel:
                 return fun(im._assemble(z, im.runtime_from_params(prm, cfg), frozen, P, edge), prm)
 
             return jax.lax.map(lambda a: jax.jvp(at, (P(frozen), params), (P(a[0]), a[1]))[1],
-                               (dz_batch, params_batch), batch_size=self.chunk)
+                               (dz_batch, params_batch), batch_size=batch_size)
 
         def predict(state, mask, dz_batch, dx, params):
             """First-order trial state: the anchor plus the responses times ``dx``, on the trial boundary."""
@@ -815,8 +820,13 @@ class ThreeTermsModel:
             return im._assemble(z, im.runtime_from_params(params, cfg), frozen, P, edge)
 
         self._tangents = jax.jit(tangents)
-        self._push_rows = jax.jit(lambda state, mask, params, dz, pb, field: push(
-            lambda s, p: rows(s, p, field), state, mask, params, dz, pb))
+        def push_rows_in(batch_size):
+            return jax.jit(lambda state, mask, params, dz, pb, field: push(
+                lambda s, p: rows(s, p, field), state, mask, params, dz, pb, batch_size))
+
+        self._push_rows_in = functools.lru_cache(maxsize=None)(push_rows_in)
+        self._push_rows = self._push_rows_in(self.chunk)
+        self._push_batch = {}  # batch the Jacobian's pushes fit in, per shape (_fitting_push)
         # First-order trial state from the last linearization (upstream's perturbation warm start): it keeps
         # the trial on the path the Jacobian was taken along, instead of a hot restart that may drift.
         self._predict = jax.jit(predict)
@@ -845,7 +855,21 @@ class ThreeTermsModel:
                 parts.append(jax.lax.map(row, c))
             return jax.tree.map(lambda *a: jnp.concatenate(a), *parts)
 
+        def pullback_rows(fun, state, params, cotangents, *args):
+            """First half of :func:`pullback` without the factorization: ``(state_bar, params_bar)`` of each row."""
+            frozen = jax.lax.stop_gradient(state)
+            _, vjp = jax.vjp(lambda s, p: fun(s, p, *args), frozen, params)
+            return jax.lax.map(vjp, cotangents)
+
+        def pullback_adjoint(state, mask, params, state_bars, params_bars, bands):
+            """Second half: each row's ``params_bar`` plus the adjoint of its ``state_bar`` on ``bands``."""
+            frozen = jax.lax.stop_gradient(state)
+            back = im._block_state_pullback(params, cfg, frozen, mask, active_fields=active,
+                                            probe_chunk_size=self.chunk, bands=bands)
+            return jax.lax.map(lambda a: jax.tree.map(jnp.add, a[1], back(a[0])[0]), (state_bars, params_bars))
+
         self.pullback = pullback
+        self.pullback_rows, self.pullback_adjoint = pullback_rows, pullback_adjoint
         self._linearization = None
         self._last_linearize = None  # (key, extra key, result, _linearization) of the latest linearize
         self._radius = None  # the boundary steps' trust radius, carried from one solve to the next
@@ -867,6 +891,8 @@ class ThreeTermsModel:
                 jax.tree.leaves(pinned[0]), jax.tree.leaves(pinned[1]))])
             if not (hit[0] == im._params_key(params) and hit[1].shape == zp.shape and np.array_equal(hit[1], zp)):
                 im._LAST_BANDS.pop(cfg, None)
+            del pinned, zp
+        del hit  # a dropped factorization must not outlive the cache while its replacement is built (20 x 20: 11 GiB)
         return im._block_bands(cfg, params, state, mask)  # at frozen = state: reused only from this very state
 
     def stored_bands(self, params, state, mask):
@@ -1030,23 +1056,47 @@ class ThreeTermsModel:
         join = lambda *a: jnp.concatenate(a)  # noqa: E731
         # One tangent solve (one block factorization) for every group; the pushes stay per group.
         self._last_linearize = self._linearization = None  # dropped first: two sets of responses need not fit
-        bands = self.exact_bands(params_x, state, mask)  # exact here: a reused one leaves the tangents to GMRES
-        dz_all = self._tangents(params_x, state, mask, jax.tree.map(join, *groups), bands)
+        large = self._im._large_bands(self.cfg.resolution.ns, len(self._im._active_state_fields(self.cfg))
+                                      * int(mask.R_cos.shape[1]), state.R_cos.dtype)
         ends = np.cumsum([jax.tree.leaves(batch)[0].shape[0] for batch in groups])
-        parts = [(jax.tree.map(lambda a: a[lo:hi], dz_all), batch)
-                 for lo, hi, batch in zip(np.r_[0, ends[:-1]], ends, groups)]
-        if self.has_rows:
-            columns = np.hstack([np.asarray(self._push_rows(state, mask, params_x, dz, batch, field)).T
-                                 for dz, batch in parts])
-        else:  # no rows: the responses (the gradient's) without columns
-            columns = np.zeros((0, int(ends[-1]) if len(ends) else 0))
-        del bands, dz_all
-        if self._im._large_bands(self.cfg.resolution.ns, len(self._im._active_state_fields(self.cfg))
-                                 * int(mask.R_cos.shape[1]), state.R_cos.dtype):
-            # a large system keeps its responses (the trials' first-order seeds) in host memory: the GPU then
-            # holds one block factorization at a time beside them (16 x 16 on 201 surfaces: 4.7 GiB)
-            parts = [(jax.tree.map(np.asarray, dz), batch) for dz, batch in parts]
-            join = lambda *a: np.concatenate(a)  # noqa: E731
+        bands = self.exact_bands(params_x, state, mask)  # exact here: a reused one leaves the tangents to GMRES
+        if not large:
+            dz_all = self._tangents(params_x, state, mask, jax.tree.map(join, *groups), bands)
+            parts = [(jax.tree.map(lambda a: a[lo:hi], dz_all), batch)
+                     for lo, hi, batch in zip(np.r_[0, ends[:-1]], ends, groups)]
+            if self.has_rows:
+                columns = np.hstack([np.asarray(self._fitting_push(state, mask, params_x, dz, batch, field)).T
+                                     for dz, batch in parts])
+            else:  # no rows: the responses (the gradient's) without columns
+                columns = np.zeros((0, int(ends[-1]) if len(ends) else 0))
+            del bands, dz_all
+        else:
+            # A large system (20 x 20 on 101 surfaces: an 11 GiB factorization) solves its tangents
+            # _LARGE_TANGENT_SLICE columns at a time into host memory (all 1600 at once with the factorization did not
+            # fit a 32 GB GPU), drops the factorization (also the refinement's cached one: the next evaluation
+            # refactors), then pushes the columns slice by slice beside nothing but the state.
+            batch_all = jax.tree.map(join, *groups)
+            n_all, step = int(ends[-1]), _LARGE_TANGENT_SLICE
+            host = [jax.tree.map(np.asarray, self._tangents(
+                params_x, state, mask, jax.tree.map(lambda a, lo=lo: a[lo:lo + step], batch_all), bands))
+                for lo in range(0, n_all, step)]
+            del bands
+            self._im._LAST_BANDS.pop(self.cfg, None)
+            dz_host = jax.tree.map(lambda *a: np.concatenate(a), *host)
+            del host
+            parts = [(jax.tree.map(lambda a, lo=lo, hi=hi: a[lo:hi], dz_host), batch)
+                     for lo, hi, batch in zip(np.r_[0, ends[:-1]], ends, groups)]
+            if self.has_rows:
+                pieces = []
+                for lo in range(0, n_all, step):
+                    dz_slice = jax.tree.map(lambda a, lo=lo: jnp.asarray(a[lo:lo + step]), dz_host)
+                    b_slice = jax.tree.map(lambda a, lo=lo: a[lo:lo + step], batch_all)
+                    pieces.append(np.asarray(self._fitting_push(state, mask, params_x, dz_slice, b_slice, field)).T)
+                    del dz_slice
+                columns = np.hstack(pieces)
+            else:
+                columns = np.zeros((0, n_all))
+            join = lambda *a: np.concatenate(a)  # noqa: E731 (the responses stay in host memory)
         dz = (jax.tree.map(join, *[dz for dz, _ in parts[:n_coordinates]]) if n_coordinates
               else jax.tree.map(lambda a: a[:0], parts[0][0]))  # no coordinates (a fixed boundary): an empty batch
         self._linearization = (np.asarray(x, dtype=float).copy(), state, mask, dz)
@@ -1055,6 +1105,25 @@ class ThreeTermsModel:
         batch = jax.tree.map(join, *[batch for _, batch in parts])
         self._last_linearize = (key, extra_key, (columns, dz, batch, aux), self._linearization)
         return columns, dz, batch, aux
+
+    def _fitting_push(self, state, mask, params, dz, batch, field):
+        """The interface rows' columns along ``dz`` (:attr:`_push_rows`) in the largest batch, ``chunk`` at most, that
+        the device holds: a batch that runs out of memory is halved and pushed again.  The batch's virtual-casing
+        tangents dominate: 1.8 GiB a column at 20 x 20 with a 64-point interface grid, where 4 did not fit beside
+        the rest.  The batch that fitted is kept per shape of the pushed columns."""
+        args = (state, mask, params, dz, batch, field)
+        key = tuple((tuple(a.shape), str(a.dtype)) for a in jax.tree.leaves((dz, batch)))
+        size = self._push_batch.get(key, int(self.chunk))
+        while True:
+            try:
+                columns = np.asarray(self._push_rows_in(size)(*args))  # synchronous: an allocation failure lands here
+            except jax.errors.JaxRuntimeError as error:
+                if "RESOURCE_EXHAUSTED" not in str(error) or size <= 1:
+                    raise
+                size //= 2
+                continue
+            self._push_batch[key] = size
+            return columns
 
     def solve_boundary(self, params, field, *, x0=None, jacobian=None, ftol=1e-4, jacobian_ftol=1e-2, max_nfev=60,
                        target_cost=None, refresh_on_stall=False, slow_cost=None, verbose=0):

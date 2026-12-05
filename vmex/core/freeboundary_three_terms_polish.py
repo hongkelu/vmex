@@ -99,6 +99,10 @@ def _products(problem, x, sol):
     field = problem.field(xj)
     group = jax.tree.map(lambda a: a[:n_fit], model.boundary_directions(params, b))
     bands = model.exact_bands(params, state, mask)
+    im, cfg = model._im, model.cfg
+    if im._large_bands(cfg.resolution.ns, len(im._active_state_fields(cfg)) * int(mask.R_cos.shape[1]),
+                       state.R_cos.dtype):
+        return _host_band_products(problem, x, sol, group, bands, field, n_fit)
     if getattr(problem, "_hybrid_pullback", None) is None:
         problem._hybrid_pullback = jax.jit(lambda st, mk, p, cot, fld, bd: model.pullback(
             model.rows, st, mk, p, cot, fld, bands=bd))
@@ -110,6 +114,44 @@ def _products(problem, x, sol):
 
     def JTU(U):
         bar = problem._hybrid_pullback(state, mask, params, jnp.asarray(U.T), field, bands)
+        gb, _ = problem._coordinates(params, jnp.asarray(b), xj, bar)
+        return np.asarray(gb).T[:n_fit]
+    return JV, JTU
+
+
+def _host_band_products(problem, x, sol, group, bands, field, n_fit):
+    """``(JV, JTU)`` of :func:`_products` for a system whose factorization and the rows' tangent or reverse pass do
+    not fit the GPU together (20 x 20 on 101 surfaces with a 64-point interface grid: an 11 GiB factorization).
+    The factorization waits in host memory and is on the device only for each product's linear solve; the rows'
+    pushes and reverse passes run without it (``model.pullback_rows`` then ``model.pullback_adjoint``)."""
+    model, xj = problem.model, jnp.asarray(x)
+    state, mask, params = sol["aux"]
+    b = np.asarray(sol["x"], dtype=float)
+    device = jax.tree.leaves(state)[0].sharding
+    host = jax.device_get(bands)
+    del bands
+    model._im._LAST_BANDS.pop(model.cfg, None)  # its device copy: the next evaluation refactors anyway
+    if getattr(problem, "_host_band_programs", None) is None:
+        problem._host_band_programs = (
+            jax.jit(lambda st, p, cot, fld: model.pullback_rows(model.rows, st, p, cot, fld)),
+            jax.jit(model.pullback_adjoint))
+    rows_back, adjoint = problem._host_band_programs
+
+    def on_device(fn):
+        resident = jax.device_put(host, device)
+        try:
+            return jax.block_until_ready(fn(resident))
+        finally:
+            del resident
+
+    def JV(V):
+        d = jax.tree.map(lambda a: jnp.tensordot(jnp.asarray(V.T), a, axes=1), group)
+        dz = on_device(lambda bd: model._tangents(params, state, mask, d, bd))
+        return np.asarray(model._fitting_push(state, mask, params, dz, d, field)).T
+
+    def JTU(U):
+        state_bars, params_bars = jax.block_until_ready(rows_back(state, params, jnp.asarray(U.T), field))
+        bar = on_device(lambda bd: adjoint(state, mask, params, state_bars, params_bars, bd))
         gb, _ = problem._coordinates(params, jnp.asarray(b), xj, bar)
         return np.asarray(gb).T[:n_fit]
     return JV, JTU
@@ -159,7 +201,11 @@ def hybrid_polish(problem, x, sol):
         r, e0 = np.asarray(sol["rows"], dtype=float), error(sol["aux"])
     krylov, unmet, quiet, n, why = 0, 0, 0, 0, "capped"
     refresh, rebuilt, refreshes, c_prec, fresh_here = False, True, 0, 0.5 * r @ r, False
+    JV = JTU = A = AT = None
     for n in range(1, method.hybrid_rounds + 1):
+        # the last round's products hold its point's block factorization (``_products``): dropped before this
+        # round factors its own, or two factorizations are alive at once (16 x 16 on 151 surfaces: 2 x 9 GiB)
+        JV = JTU = A = AT = None
         if refresh:  # far from where the preconditioner was taken, or no step on it: this point's own Jacobian
             J_prev = exact_jacobian(problem, x, sol)
             sol.pop("J", None)
@@ -184,6 +230,7 @@ def hybrid_polish(problem, x, sol):
             problem._count("polish_linalg_failures")
             why, n = "linear algebra failed", n - 1
             break
+        JV = JTU = A = AT = None  # the step is known: its trials' refinements need the room (20 x 20: 11 GiB)
         krylov += Qk.shape[1]
         gain = 1.0 - np.linalg.norm(Wk @ zk + r) / max(np.linalg.norm(r), 1e-300)  # the round's model's expectation
         step = D * (V @ ((Qk @ zk) / S))
@@ -217,6 +264,7 @@ def hybrid_polish(problem, x, sol):
         if quiet >= need:
             why = "boundary error settled"
             break
+    JV = JTU = A = AT = None  # the last round's factorization, before the exact Jacobian factors its own
     t1 = time.time()
     if fresh_here:  # the last refresh was taken at this very point: it is the point's exact Jacobian
         state, mask, prm = sol["aux"]

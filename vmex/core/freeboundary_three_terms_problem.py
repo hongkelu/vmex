@@ -272,7 +272,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
     @classmethod
     def from_loss(cls, inp, loss, x0, *, field_from_parameters, plasma_from_parameters=None, scales=None, names=None,
                   quantities=(), parameter_quantities=(), boundary_quantities=(), config=None, method=None,
-                  boundary_ftol=1e-3, boundary_max_nfev=40, boundary_max_residual=None, boundary_start=None):
+                  boundary_ftol=1e-3, boundary_max_nfev=40, boundary_max_residual=None, boundary_start=None,
+                  boundary_start_max_residual=None):
         """Solve the seed design's free boundary (that of ``x0`` on the deck ``inp``).
 
         ``config``
@@ -289,7 +290,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             solution: the trial tries its next start, or is rejected.
         ``boundary_start``
             A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  This is
-            the seed design's boundary as it is, re-fitted only if it misses ``boundary_max_residual``.  It is also
+            the seed design's boundary as it is, re-fitted only if it misses ``boundary_start_max_residual`` (default
+            ``boundary_max_residual``; a restart on a finer grid starts above a trial's cap, and its polish, not a
+            cold fit, brings it down: a 20 x 20 cold fit does not fit a 32 GB GPU).  It is also
             the start of the fits before the first gradient.  A WOUT's equilibrium also seeds the seed design's solve,
             because the interior state is not unique to the force tolerance.
 
@@ -314,11 +317,12 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                    quantities=tuple(quantities), parameter_quantities=tuple(parameter_quantities),
                    boundary_quantities=tuple(boundary_quantities), method=method, boundary_ftol=boundary_ftol,
                    boundary_max_nfev=boundary_max_nfev, boundary_max_residual=boundary_max_residual,
+                   boundary_start_max_residual=boundary_start_max_residual,
                    boundary_start=boundary_start)
 
     def __init__(self, model, loss, x0, *, field_from_parameters, plasma_from_parameters, scales, names, quantities,
                  parameter_quantities, boundary_quantities=(), method=None, boundary_ftol, boundary_max_nfev,
-                 boundary_max_residual=None, boundary_start=None):
+                 boundary_max_residual=None, boundary_start=None, boundary_start_max_residual=None):
         im = model._im
         self.model = model
         self.method = ThreeTermsMethod() if method is None else method
@@ -333,6 +337,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self.field = lambda x: model.labelled(field_from_parameters(x))
         self.boundary_ftol, self.boundary_max_nfev = float(boundary_ftol), int(boundary_max_nfev)
         self.boundary_max_residual = None if boundary_max_residual is None else float(boundary_max_residual)
+        self.boundary_start_max_residual = (self.boundary_max_residual if boundary_start_max_residual is None
+                                            else float(boundary_start_max_residual))
         x0 = np.asarray(x0, dtype=float)
         params_at = (lambda params, x: params) if plasma_from_parameters is None else plasma_from_parameters
         self._params_at = jax.jit(lambda x: params_at(model.params0, x))
@@ -522,10 +528,10 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                 why.append("the saved boundary has no certified equilibrium")
             else:
                 fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1)
-                if not self._fits(fit, field):
+                if not self._fits(fit, field, self.boundary_start_max_residual):
                     self.stats["boundary_evaluations"] += 1
                     fit = None
-                    why.append("the saved boundary is outside boundary_max_residual")
+                    why.append("the saved boundary is outside boundary_start_max_residual")
         if fit is None:
             for start in starts:
                 if anchor:  # the radius the anchor's last polish started with: a trial at the anchor's design
@@ -577,13 +583,14 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             self.model._linearization = None
         self.model._im._HOT_CACHE[self.model.cfg] = state
 
-    def _fits(self, fit, field):
-        """Every interface residual of ``fit`` within ``boundary_max_residual`` (when set)."""
-        if self.boundary_max_residual is None:
+    def _fits(self, fit, field, limit=False):
+        """Every interface residual of ``fit`` within ``limit`` (default ``boundary_max_residual``; ``None``: any)."""
+        limit = self.boundary_max_residual if limit is False else limit
+        if limit is None:
             return True
         state, _, params_b = fit["aux"]
         residual = self.model.boundary_residual(state, params_b, field)
-        return max(residual.normal, residual.pressure, residual.sheet_current) <= self.boundary_max_residual
+        return max(residual.normal, residual.pressure, residual.sheet_current) <= limit
 
     def _reject(self, key, reason):
         self.stats["failed"] += 1
@@ -748,7 +755,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         return _nonlinear_constraint(self.constraint_values, self.constraint_jac, lower, upper, scales)
 
     def _box_bounds_active(self):
-        """Whether the box goes to SLSQP as bounds now (``method.box_bounds``, at the accepted point's linearization)."""
+        """Whether the box goes to SLSQP as bounds now (``method.box_bounds``, at the accepted point's
+        linearization)."""
         mode = self.method.box_bounds
         if mode is None or self._trust is None:
             return False

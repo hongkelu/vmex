@@ -2213,22 +2213,36 @@ def _refined_state(cfg: ImplicitConfig, params: ImplicitParams,
         # so the anchor lands at the residual floor, not just under ``tol``.
         if _REFINE_BLOCK_MAX_STEPS <= 0:
             return z, residual
-        factors = _refine_block_factors(cfg, params, state, dof_mask, z)
-        best_z, best, stalled = z, residual, 0
-        for _ in range(_REFINE_BLOCK_MAX_STEPS):
-            z, _, residual_norm, linear = _refine_block_step(
-                cfg, params, state, dof_mask, z, factors)
-            previous, residual = residual, float(residual_norm)
-            if not np.isfinite(residual):
-                break
-            if residual < best:
-                best_z, best = z, residual
-            stalled = stalled + 1 if residual > _REFINE_BLOCK_STALL * previous else 0
-            if stalled and best <= tol:
-                break
-            if stalled >= 2 or (float(linear) > _REFINE_MIN_PROGRESS
-                                and residual >= previous):
-                break
+        z_start, residual_start = z, residual
+        for attempt in range(2):
+            reused = _SOLVE_STATS.get(cfg, {}).get("block_bands_reused") or 0
+            factors = _refine_block_factors(cfg, params, state, dof_mask, z)
+            reused = (_SOLVE_STATS.get(cfg, {}).get("block_bands_reused") or 0) > reused
+            best_z, best, stalled = z, residual, 0
+            for _ in range(_REFINE_BLOCK_MAX_STEPS):
+                z, _, residual_norm, linear = _refine_block_step(
+                    cfg, params, state, dof_mask, z, factors)
+                previous, residual = residual, float(residual_norm)
+                if not np.isfinite(residual):
+                    break
+                if residual < best:
+                    best_z, best = z, residual
+                stalled = stalled + 1 if residual > _REFINE_BLOCK_STALL * previous else 0
+                if stalled and best <= tol:
+                    break
+                if stalled >= 2 or (float(linear) > _REFINE_MIN_PROGRESS
+                                    and residual >= previous):
+                    break
+            # A reused factorization (REFINEMENT_BANDS_REUSE_TOL, across boundaries with
+            # REFINEMENT_REUSE_ACROSS_BOUNDARIES) is only a preconditioner: where its steps
+            # miss ``tol``, the block phase runs once more on this iterate's own factorization
+            # rather than leave the anchor uncertified.
+            if best <= tol or not reused or attempt:
+                return best_z, best
+            del factors
+            _LAST_BANDS.pop(cfg, None)
+            _count(cfg, refinement_reuse_retries=1)
+            z, residual = z_start, residual_start
         return best_z, best
 
     def refine_from(z, fz, residual):

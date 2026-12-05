@@ -126,6 +126,43 @@ def test_curvature_memo_rotates_converging_and_drops_while_shaping():
     assert _rotate_curvature_memo(p, Q_old, Q_new, values=shaping)
 
 
+def test_relabel_settle_change_and_cold_fit_settled_stop():
+    """The re-label's settle measure (the largest per-round relative change of any tracked quantity over the window)
+    and cold_fit_in_rounds' ``settled`` hook: a fit ends after the round the hook accepts (reason ``"settled"``, no
+    final Jacobian), short of the full fit's cost."""
+    from vmex.core.freeboundary_normal_subspace import _settle_change
+    from vmex.core.freeboundary_three_terms_polish import cold_fit_in_rounds
+
+    history = [[1.0, 2.0], [1.001, 2.0], [1.0015, 2.01], [1.0016, 2.01]]
+    assert _settle_change(history[:3], 3) == (np.inf, None)
+    change, j = _settle_change(history, 3)
+    assert j == 1 and change == pytest.approx(0.01 / 2.01)
+
+    class Rosenbrock:  # nonlinear rows: a fixed Jacobian stalls, so the fit takes several rounds
+        x0, _radius = np.array([-1.2, 1.0]), None
+
+        def evaluate(self, z, params, field):
+            z = np.asarray(z, dtype=float)
+            return np.array([1.0 - z[0], 10.0 * (z[1] - z[0] ** 2)]), None
+
+        def linearize(self, z, aux, field):
+            z = np.asarray(z, dtype=float)
+            return np.array([[-1.0, 0.0], [-20.0 * z[0], 10.0]]), None, None, aux
+
+    calls = []
+
+    def settled(x, rows, aux):
+        calls.append(np.array(x))
+        return len(calls) >= 2
+
+    kwargs = dict(ftol=1e-14, jacobian_ftol=1e-14, max_nfev=5, rounds=20)
+    fit = cold_fit_in_rounds(Rosenbrock(), None, None, settled=settled, **kwargs)
+    assert fit["reason"] == "settled" and not fit["converged"] and fit["njev"] == len(calls) == 2
+    full = cold_fit_in_rounds(Rosenbrock(), None, None, **kwargs)
+    assert full["reason"] != "settled" and full["njev"] > 2
+    assert full["rows"] @ full["rows"] < fit["rows"] @ fit["rows"]
+
+
 def test_weak_subspace_and_low_rank_hessian():
     """The weak directions are the scaled Jacobian's small singular directions at unit ESS length, and the
     low-rank Hessian is exact when the measured curvature lies in their span."""

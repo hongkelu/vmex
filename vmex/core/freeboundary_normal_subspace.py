@@ -192,6 +192,17 @@ def _shaping(problem, values=None):
     return any((v := trust.violation(r)) is not None and v >= trust.shaping[0] for r in rows)
 
 
+def _settle_change(history, window):
+    """The largest per-round relative change of any tracked quantity (one row of ``history`` per round: B.n, p, K
+    and the values) over the last ``window`` rounds, and its index; ``(inf, None)`` before ``window + 1`` rounds."""
+    if len(history) <= window:
+        return np.inf, None
+    recent = np.asarray(history[-(window + 1):], dtype=float)
+    change = np.max(np.abs(np.diff(recent, axis=0)), axis=0) / np.maximum(np.abs(recent[-1]), 1e-12)
+    j = int(np.argmax(change))
+    return float(change[j]), j
+
+
 def _rotate_curvature_memo(problem, Q_old, Q_new, max_leak=0.05, values=None):
     """Rotate cached weak-subspace curvature ``(W, SW, GW)`` from ``Q_old`` into ``Q_new`` when the normal
     subspace moved little (projection leak <= ``max_leak``); otherwise drop it so fresh probes are taken.
@@ -468,9 +479,29 @@ def relabel(problem, x) -> bool:
             model.x0, start = x_full.copy(), x_full.copy()
         n_int = int(model._n_interface)
         fitted = _InterfaceRows(model, n_int) if boundary_only else model
+        history, settle = [], method.relabel_settle
+
+        def settled(z, rows_z, aux_z):
+            """Almost converged: B.n, p, K and every value settled to ``relabel_settle`` a round (class docs)."""
+            try:
+                st, _, prm = aux_z
+                res = model.boundary_residual(st, prm, field)
+                vals = np.asarray(problem._rows(st, prm, xj), dtype=float)
+            except (VmecError, RuntimeError, jax.errors.JaxRuntimeError, FloatingPointError,
+                    ValueError):
+                return False  # no values here: the fit goes on
+            history.append(np.r_[res.normal, res.pressure, res.sheet_current, vals])
+            change, j = _settle_change(history, int(method.relabel_settle_rounds))
+            which = ("-" if j is None else ("B.n", "p", "K", "objective")[j] if j < 4 else f"row {j - 3}")
+            problem._log(f"[normal_subspace] re-label round {len(history)}: B.n/p/K {res.normal:.4e}/"
+                         f"{res.pressure:.4e}/{res.sheet_current:.4e}, objective {vals[0]:.6e}; largest change a "
+                         f"round {change:.1e} ({which})")
+            return change <= settle
+
         fit = cold_fit_in_rounds(fitted, params, field, x0=start, ftol=method.relabel_ftol,
                                  jacobian_ftol=method.relabel_ftol, max_nfev=method.relabel_max_nfev,
-                                 rounds=method.relabel_rounds, slow_cost=1.0 - method.relabel_ftol, log=problem._log)
+                                 rounds=method.relabel_rounds, slow_cost=1.0 - method.relabel_ftol, log=problem._log,
+                                 settled=settled if settle else None)
     except (VmecError, RuntimeError, np.linalg.LinAlgError, ValueError) as exc:
         problem._log(f"[normal_subspace] re-label failed: {exc}")
     finally:

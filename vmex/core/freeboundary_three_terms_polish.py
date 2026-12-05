@@ -301,13 +301,15 @@ def hybrid_polish(problem, x, sol):
 
 def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_ftol=1e-2, max_nfev=60,
                        slow_cost=None, rounds=40, verbose=0, log=None, refresh_gain=None, carry="last",
-                       geodesic=None):
+                       geodesic=None, settled=None):
     """The cold fit of ``model`` (no Jacobian given) as rounds of Levenberg-Marquardt steps (module docstring).
 
     At most ``rounds`` fresh Jacobians; the fit ends at ``jacobian_ftol`` (a round that converged) or when a round
     takes no step, then reused-Jacobian steps go on to ``ftol`` on the last Jacobian (fresh where the last round
     moved).  ``refresh_gain``, ``carry`` and ``geodesic`` go to every round (:func:`_levenberg_marquardt`; off and ``"last"`` by
-    default); a round ended by ``refresh_gain`` is not a converged one.  Returns
+    default); a round ended by ``refresh_gain`` is not a converged one.  ``settled(x, rows, aux)``, called after every
+    round that moved, ends the fit there (reason ``"settled"``, not converged; no final Jacobian or finishing steps)
+    when it returns true.  Returns
     :meth:`~vmex.core.freeboundary_three_terms.ThreeTermsModel.solve_boundary`'s dictionary."""
     t0 = time.time()
     slow_cost = _fb.LM_SLOW_COST if slow_cost is None else slow_cost
@@ -330,6 +332,11 @@ def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_fto
         x, r, aux = np.asarray(out["x"], dtype=float), out["rows"], out["aux"]
         if out["converged"] or not moved:
             break
+        if settled is not None and settled(x, r, aux):  # almost converged: no final Jacobian, no finishing steps
+            if log is not None:
+                log(f"[cold fit] {njev} Jacobians, {nfev} evaluations, {time.time() - t0:.0f} s, cost "
+                    f"{0.5 * r @ r:.6e}: settled")
+            return dict(out, x=x, rows=r, aux=aux, jacobian=J, nfev=nfev, njev=njev, converged=False, reason="settled")
     if moved:
         J = model.linearize(x, aux, field)[0]
         njev += 1

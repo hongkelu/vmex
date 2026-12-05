@@ -50,9 +50,9 @@ def _default_cache_max_size(path: str | None = None) -> int:
 
     The bound has to be large.  One free-boundary or single-stage executable
     is tens of megabytes and a single optimization walks a whole family of
-    them, so the historical 1 GiB bound sat permanently at its cap and evicted
-    the executables the next stage asked for -- every run paid a cold compile
-    that the cache existed to avoid.  Scale with the filesystem that holds the
+    them, so a 1 GiB bound sits permanently at its cap and evicts the
+    executables the next stage asks for -- every run pays a cold compile that
+    the cache exists to avoid.  Scale with the filesystem that holds the
     cache and cap at a size any current workstation can spare.
     """
     try:
@@ -173,16 +173,8 @@ def _prune_cache_entries(cache_dir: str, max_entries: int,
 
 
 def _env(name: str, default: str = "") -> str:
-    """Read ``VMEX_<name>``, falling back to the legacy ``VMEC_JAX_<name>``.
-
-    The package was renamed vmec_jax -> vmex; environment variables a user may
-    have set in their shell profile (the ``*_COMPILATION_CACHE*`` knobs in
-    particular) keep working under their old names for one release.
-    """
-    val = os.environ.get(f"VMEX_{name}")
-    if val is not None:
-        return val
-    return os.environ.get(f"VMEC_JAX_{name}", default)
+    """Read the environment variable ``VMEX_<name>``."""
+    return os.environ.get(f"VMEX_{name}", default)
 
 
 _CACHE_DESERIALIZE_SAFE_JAXLIB = (0, 10)

@@ -141,7 +141,8 @@ MAX_ITERATIONS = None              # VMEC iteration cap of every solve (None: th
 VC_GRID = int(os.environ.get("VC_GRID", 48))
 CHUNK = 4                          # Jacobian columns per batch (memory)
 BOUNDARY_FTOL = 1e-3               # relative cost change at which a trial's boundary steps stop
-BOUNDARY_MAX_RESIDUAL = 0.05       # largest interface RMS (B.n, pressure balance or K, over |B|) of a solved trial
+BOUNDARY_MAX_RESIDUAL = 1e-3       # largest interface RMS (B.n, pressure balance or K, over |B|) of a solved trial:
+#                                    a trial above it is rejected (a 2.6-box shaping step was accepted at B.n 2.2e-2)
 OPTIMIZER_FTOL = 1e-10
 KKT_ACTIVE = 1e-3                  # step log: a scaled constraint row this close to its bound counts as active
 PHIEDGE_STEP = 0.05                # coordinate scale of the relative PHIEDGE change

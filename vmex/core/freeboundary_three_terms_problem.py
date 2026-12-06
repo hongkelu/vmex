@@ -904,7 +904,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         with the normal-subspace gauge its reference moves to the fit: no value of the point changes.  A candidate whose
         trial was rejected (SLSQP can ask for the gradient at one) raises
         :class:`~vmex.core.errors.TrialRejectedError`, which ends that SLSQP run; :func:`vmex.core.optimize.minimize`
-        restarts it from the accepted point."""
+        restarts it from the accepted point.  Returns ``True`` when SLSQP must restart from ``x`` (its box bounds
+        moved, or a re-label changed the point's values): :class:`vmex.core.optimize.StatefulProblem`."""
+        self._restart_optimizer = False
         x = np.asarray(self._x(x), dtype=float)
         key = x.tobytes()
         if key not in self._cache:
@@ -926,9 +928,10 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         if self.model.normal_subspace:
             every = int(self.method.relabel_every)
             if every > 0 and self.accepted_step % every == 0 and _normal_subspace.relabel(self, x):
-                return  # re-labelled: the reference is the gauge-free root, the point already rebased
+                return self._restart_optimizer  # re-labelled: the reference is the gauge-free root, already rebased
             if not _normal_subspace.maybe_reset_gauge(self, x):
                 _normal_subspace.rebase(self, x)
+        return self._restart_optimizer
 
     def label_share(self, x):
         """The label rows' share of ``x``'s boundary-fit cost (0 without label rows, and where they were set)."""

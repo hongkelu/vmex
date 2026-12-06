@@ -107,7 +107,7 @@ def _interface_terms(inp, state, external_field, *, runtime, nphi, ntheta, digit
     """Rows and weights of :func:`boundary_residual`, plus the boundary points ``(3, nphi, ntheta)``."""
     data = vc.surface_field_data_from_state(inp, state, runtime=runtime, nphi=nphi, ntheta=ntheta)
     interface = vc.PlasmaVacuumInterface.from_surface_data(
-        data, p_edge=p_edge, digits=digits, precision=precision)
+        data, p_edge=p_edge, digits=digits, precision=precision, one_pass=True)
     B_in = jnp.asarray(data.B_total)
     B_out = interface.total_B_out(external_field)
     B2 = interface.Bin_mag2
@@ -837,7 +837,7 @@ class ThreeTermsModel:
                 params, cfg, jax.lax.stop_gradient(state), mask, batch, active_fields=active,
                 probe_chunk_size=self.chunk, response_chunk_size=self.chunk,
                 certify_rtol=float(cfg.jacobian_adjoint_tol), certify_maxiter=int(cfg.jacobian_adjoint_maxiter),
-                bands=bands)[0]
+                bands=bands, rhs_chunk_size=self.chunk)[0]
 
         def push(fun, state, mask, params, dz_batch, params_batch, batch_size):
             """Columns of ``fun(state, params)`` along the stacked responses, ``batch_size`` at a time.

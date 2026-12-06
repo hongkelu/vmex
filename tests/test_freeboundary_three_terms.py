@@ -756,6 +756,39 @@ def test_flat_arc_follow_over_accepted_steps():
     assert problem.stats["label_sets"] == 1 and problem.label_share(x) < 1e-8
 
 
+
+@needs_vc
+@pytest.mark.full
+def test_from_coils_is_the_hand_built_problem():
+    """``from_coils`` is ``from_loss`` with a :class:`CoilDesign`: the same values and constraint rows at the seed and
+    at a trial, the bands as its default constraints (each row scaled by its bound), and the solved state and runtime
+    for a ``loss(state, runtime)``."""
+    from essos.coils import Coils
+
+    from vmex.core.coil_design import CoilDesign
+
+    inp = replace(_deck("input.LandremanPaul2021_QA_lowres", 3, 13), phiedge=-0.025, curtor=0.0, am=np.zeros(21))
+    coils = Coils.from_json(str(DATA / "ESSOS_biot_savart_LandremanPaulQA.json"))
+    common = dict(config=vj.ThreeTermsConfig(labelling="flat_arc", label_weight=1e-3, nphi=24, ntheta=24,
+                                              quadrature=(4 * 2 * 24, 48)),
+                  method=GN, boundary_ftol=1e-10, boundary_max_nfev=80)
+    simple = ThreeTermsFreeBoundaryProblem.from_coils(
+        inp, coils, opt.aspect_ratio, constraints=[(opt.mean_iota, opt.at_least(0.1))], current_dofs=(0,), **common)
+    design = CoilDesign(coils, current_dofs=(0,))
+    manual = ThreeTermsFreeBoundaryProblem.from_loss(
+        inp, lambda state, runtime, x: opt.aspect_ratio(state, runtime), design.x0, field_from_parameters=design,
+        scales=design.scales, names=design.dof_names, quantities=(opt.mean_iota,), **common)
+    assert simple.design.size == design.size and tuple(simple.names) == tuple(design.dof_names)
+    trial = design.x0 + 0.5 * design.scales[0] * np.eye(design.size)[0]  # the first coil current, +3 %
+    for x in (design.x0, trial):
+        np.testing.assert_allclose(simple.fun(x), manual.fun(x), rtol=1e-12)
+        np.testing.assert_allclose(simple.constraint_values(x), manual.constraint_values(x), rtol=1e-12)
+    (band,) = simple.default_constraints()
+    np.testing.assert_allclose(band.lb, [1.0])  # mean iota >= 0.1, divided by 0.1
+    assert np.all(np.isinf(band.ub))
+    state, runtime = simple.state_runtime(design.x0)
+    assert float(opt.aspect_ratio(state, runtime)) == pytest.approx(simple.fun(design.x0), rel=1e-12)
+
 def _lp_beta0p5_profiles(inp):
     """Landreman--Buller--Drevlak kinetic profiles whose 2 e n T is the LP QA 0.5% deck's pressure."""
     from vmex.core import bootstrap as bs

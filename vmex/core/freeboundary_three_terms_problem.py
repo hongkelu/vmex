@@ -330,6 +330,74 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                    boundary_start_max_residual=boundary_start_max_residual,
                    boundary_start=boundary_start)
 
+    @classmethod
+    def from_coils(cls, inp, coils, loss, *, constraints=(), coil_limits=None, current_dofs=(), vary_phiedge=False,
+                   plasma_current=None, plasma_current_spline=False, scales=None, config=None, method=None,
+                   **solver_options):
+        """The single stage of a coil set and the deck ``inp``: the simple entry point.
+
+        ``coils`` (ESSOS coils) and ``inp`` (the plasma) are the seed design.  The design vector is that of a
+        :class:`~vmex.core.coil_design.CoilDesign` (``current_dofs``, ``vary_phiedge``, ``plasma_current``,
+        ``plasma_current_spline`` and ``scales`` as there): coil shapes, the chosen coil currents and, optionally,
+        PHIEDGE and the plasma current profile.  ``problem.design`` is that design (``problem.design.coils_from_x``).
+
+        ``loss(state, runtime)`` is the objective on the trial's free-boundary equilibrium, as in
+        :meth:`vmex.core.problem.VmecProblem.from_loss` (a loss with three required positional parameters,
+        ``(state, runtime, x)``, also sees the design).
+        ``constraints`` are ``(quantity, band)`` pairs, ``quantity(state, runtime)`` a scalar and ``band`` from
+        :func:`vmex.optimize.at_least`, :func:`~vmex.optimize.at_most` or :func:`~vmex.optimize.between`; they are
+        hard constraints of the optimizer, each scaled by its bound.  ``coil_limits`` (a
+        :class:`~vmex.core.coil_design.CoilLimits`) adds its coil rows as a constraint.  :func:`vmex.optimize.minimize`
+        then needs only the problem: ``opt.minimize(problem)`` runs SLSQP under these constraints
+        (:meth:`default_constraints`).
+
+        ``config``, ``method`` and ``solver_options`` (``boundary_ftol``, ``boundary_max_nfev``,
+        ``boundary_max_residual``, ``boundary_start``, ``boundary_start_max_residual``) are those of
+        :meth:`from_loss`.
+        """
+        import inspect
+
+        from .coil_design import CoilDesign, coil_constraint
+
+        design = CoilDesign(coils, current_dofs=current_dofs, scales=scales,
+                            phiedge=float(inp.phiedge) if vary_phiedge else None, plasma_current=plasma_current,
+                            plasma_current_spline=plasma_current_spline)
+        try:  # three required positional parameters: (state, runtime, x)
+            required = [p for p in inspect.signature(loss).parameters.values()
+                        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
+            takes_x = len(required) >= 3
+        except (TypeError, ValueError):
+            takes_x = False
+        objective = loss if takes_x else (lambda state, runtime, x: loss(state, runtime))
+        quantities, lower, upper, row_scales = [], [], [], []
+        for item in constraints:
+            quantity, band = item
+            lo = -np.inf if band.lower is None else band.lower
+            hi = np.inf if band.upper is None else band.upper
+            if np.ndim(lo) or np.ndim(hi):
+                raise TypeError("from_coils constraints bound scalar quantities: one (quantity, band) per row")
+            finite = [abs(float(v)) for v in (lo, hi) if np.isfinite(v) and v != 0]
+            quantities.append(quantity)
+            lower.append(float(lo))
+            upper.append(float(hi))
+            row_scales.append(max(finite) if finite else 1.0)
+        problem = cls.from_loss(inp, objective, design.x0, field_from_parameters=design,
+                                plasma_from_parameters=design.plasma_from_parameters, scales=design.scales,
+                                names=design.dof_names, quantities=tuple(quantities), config=config, method=method,
+                                **solver_options)
+        problem.design = design
+        problem._default_constraints = []
+        if quantities:
+            problem._default_constraints.append(problem.nonlinear_constraint(lower, upper, scales=row_scales))
+        if coil_limits is not None:
+            problem._default_constraints.append(
+                coil_constraint(lambda x: coil_limits.rows(design.coils_from_x(x))))
+        return problem
+
+    def default_constraints(self):
+        """The constraints :meth:`from_coils` was given, for :func:`vmex.optimize.minimize` (empty otherwise)."""
+        return list(getattr(self, "_default_constraints", []))
+
     def __init__(self, model, loss, x0, *, field_from_parameters, plasma_from_parameters, scales, names, quantities,
                  parameter_quantities, boundary_quantities=(), method=None, boundary_ftol, boundary_max_nfev,
                  boundary_max_residual=None, boundary_start=None, boundary_start_max_residual=None):
@@ -831,6 +899,12 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         """``(state, params)`` of ``x``'s free boundary (``params`` the ``ImplicitParams`` it was solved at)."""
         sol = self._record(x)
         return sol["state"], sol["params"]
+
+    def state_runtime(self, x):
+        """``(state, runtime)`` of ``x``'s free boundary: the arguments of a ``loss(state, runtime)`` or of any
+        :mod:`vmex.optimize` objective, evaluated there."""
+        state, params = self.state(x)
+        return state, self.model._im.runtime_from_params(params, self.model.cfg)
 
     def boundary_residual(self, x) -> BoundaryResidual:
         """The three interface conditions at ``x``'s free boundary."""

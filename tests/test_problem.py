@@ -1013,8 +1013,9 @@ def test_shared_minimize_scales_physical_constraints_and_rejects_unsupported_met
     for method in ("L-BFGS-B", "BFGS"):
         with pytest.raises(ValueError, match="only method='SLSQP'"):
             opt.minimize(problem, method=method, constraints=constraint)
-    with pytest.raises(ValueError, match="only method='SLSQP'"):
-        opt.minimize(problem)  # the scalarized-VMEC default is not supported here
+    default = opt.minimize(problem, options={"maxiter": 50, "ftol": 1e-12})  # SLSQP is a problem's default
+    assert default.success
+    np.testing.assert_allclose(default.x, [2., 2.], atol=1e-6)  # no default_constraints: unconstrained
 
 
 def test_shared_minimize_callback_stop_keeps_last_reported_point():

@@ -2258,6 +2258,8 @@ def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
     """
     if method != "SLSQP":
         raise ValueError("minimize(FunctionProblem) supports only method='SLSQP'")
+    if not constraints and hasattr(problem, "default_constraints"):
+        constraints = problem.default_constraints()
     options = dict(options or {})
     if getattr(problem, "accept_x", None) is None:
         return _slsqp_run(problem, x0=x0, bounds=bounds, constraints=constraints, callback=callback,
@@ -2452,7 +2454,7 @@ def minimize(
     device: Any = AUTO,
     solve_kwargs: dict | None = None,
     verbose: int = 0,
-    method: str = "L-BFGS-B",
+    method: str | None = None,
     adjoint_tol: float = 1e-6,
     adjoint_maxiter: int = 300,
     max_fsq_ratio: float = 1.0e2,
@@ -2467,7 +2469,11 @@ def minimize(
     ``minimize(problem, method="SLSQP", x0=..., bounds=..., constraints=...,
     callback=..., options=..., tol=...)`` runs SciPy SLSQP on a
     :class:`~vmex.core.problem.FunctionProblem` through its public
-    value/gradient interface (see :func:`_minimize_problem`).  All coordinates,
+    value/gradient interface (see :func:`_minimize_problem`); SLSQP is the
+    default ``method`` for a problem, and without ``constraints`` a problem's
+    own ``default_constraints()`` apply (those of
+    :meth:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem.from_coils`),
+    so ``minimize(problem)`` suffices.  All coordinates,
     bounds, constraints, callbacks and returned derivatives use the problem's
     units; ``problem.scales`` conditions SciPy internally.  A problem exposing
     ``accept_x``, such as
@@ -2492,7 +2498,8 @@ def minimize(
     opt-in; :func:`least_squares` retains all existing defaults.
 
     ``method`` and remaining keywords are passed to
-    :func:`scipy.optimize.minimize` (default ``"L-BFGS-B"``; use ``bounds=``
+    :func:`scipy.optimize.minimize` (default ``"L-BFGS-B"`` for objective
+    tuples; use ``bounds=``
     and ``options={"maxiter": ...}`` in the usual scipy form).  All objective
     terms must support ``jac="implicit"`` as documented by
     :func:`least_squares`.  Plain state hot restarts are used because the
@@ -2511,7 +2518,10 @@ def minimize(
                 or adjoint_tol != 1e-6 or adjoint_maxiter != 300 or max_fsq_ratio != 1e2
                 or refine_tol != 1e-10 or forward_ftol is not None or forward_max_iterations is not None):
             raise TypeError("configure equilibrium, coordinates and adjoint controls when building the problem")
-        return _minimize_problem(objective_terms, x0=x0, method=method, **scipy_kwargs)
+        return _minimize_problem(objective_terms, x0=x0, method="SLSQP" if method is None else method,
+                                 **scipy_kwargs)
+    if method is None:
+        method = "L-BFGS-B"
     if inp is None:
         raise TypeError("objective tuples require a VmecInput")
     inp = _with_forward_controls(inp, forward_ftol, forward_max_iterations)

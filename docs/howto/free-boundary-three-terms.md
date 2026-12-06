@@ -19,6 +19,10 @@ result = vj.solve_free_boundary_multigrid(
 res = result.three_terms.boundary_residual   # RMS B.n, pressure balance and sheet current, relative to |B|
 ```
 
+`vj.solve_free_boundary(inp, external_field=field, three_terms=True)` is the
+same on one radial grid, as for NESTOR; a deck with `LTHREE_TERMS = T` needs
+no argument at all, and `vmex input.case` runs it from the command line.
+
 The interface conditions leave the boundary's poloidal labelling free;
 `labelling` fixes it: `"flat_arc"` (the default: the tangential hold, below),
 `"equal_arc"` (equal arc length on every toroidal cut of the current surface,
@@ -36,6 +40,26 @@ variable (`plasma_from_parameters=`) and its Redl self-consistency a constraint
 row (`examples/optimization/single_stage_free_boundary_optimization_three_terms.py`,
 QA at 0.5% beta).
 `examples/free_boundary_three_terms.py` compares the labellings with NESTOR.
+
+## The single stage in a few lines
+
+`ThreeTermsFreeBoundaryProblem.from_coils` builds the problem from a coil set and
+a deck: the design is the coils' shapes (and, if asked, some coil currents,
+PHIEDGE and the current profile), the loss is a `loss(state, runtime)` as for
+fixed-boundary problems, and limits are `(quantity, band)` pairs that become the
+optimizer's constraints:
+
+```python
+from vmex import optimize as opt
+
+problem = vj.ThreeTermsFreeBoundaryProblem.from_coils(
+    inp, coils, qs.total_state,
+    constraints=[(opt.min_abs_iota, opt.at_least(0.41)), (opt.aspect_ratio, opt.at_most(6.0))],
+    coil_limits=limits,                       # optional vmex.core.coil_design.CoilLimits rows
+    config=vj.ThreeTermsConfig(labelling="normal_subspace"))
+result = opt.minimize(problem)                # SLSQP under the problem's own constraints
+state, runtime = problem.state_runtime(result.x)
+```
 
 ## The single-stage method
 

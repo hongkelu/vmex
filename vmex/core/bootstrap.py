@@ -229,42 +229,6 @@ def _interpolant_extremum(modB: Array, sign: float, *, newton_steps: int = 8,
     return sign * jnp.maximum(jnp.max(sign * values, axis=1), sign * grid)  # never inside the grid extremum
 
 
-def _interpolant_extremum_single_start(modB: Array, sign: float, *, newton_steps: int = 4) -> Array:
-    """The earlier :func:`_interpolant_extremum`: Newton steps from the grid ``argmax`` alone (kept for comparison;
-    its value jumps when ``argmax`` changes between equal grid extrema)."""
-    nsurf, nt, nz = modB.shape
-    F = jnp.fft.fft2(modB, axes=(1, 2)) / (nt * nz)
-    kt = jnp.asarray(np.fft.fftfreq(nt, 1.0 / nt), dtype=modB.dtype)[:, None]
-    kz = jnp.asarray(np.fft.fftfreq(nz, 1.0 / nz), dtype=modB.dtype)[None, :]
-
-    def value_grad_hess(Fs, t, z):
-        terms = Fs * jnp.exp(1j * (kt * t + kz * z))
-        b = jnp.real(jnp.sum(terms))
-        g = jnp.real(jnp.stack([jnp.sum(1j * kt * terms), jnp.sum(1j * kz * terms)]))
-        h = -jnp.real(jnp.array([[jnp.sum(kt * kt * terms), jnp.sum(kt * kz * terms)],
-                                 [jnp.sum(kt * kz * terms), jnp.sum(kz * kz * terms)]]))
-        return b, g, h
-
-    cell = jnp.asarray([2 * np.pi / nt, 2 * np.pi / nz], dtype=modB.dtype)
-
-    def locate(Fs, Bs):
-        idx = jnp.argmax(sign * Bs)
-        t = 2 * jnp.pi * (idx // nz) / nt
-        z = 2 * jnp.pi * (idx % nz) / nz
-        for _ in range(newton_steps):
-            _, g, h = value_grad_hess(Fs, t, z)
-            step = -jnp.linalg.solve(h, g)
-            ok = jnp.all(jnp.isfinite(step)) & (jnp.linalg.det(h) > 0) & (sign * h[0, 0] < 0)
-            step = jnp.where(ok, jnp.clip(step, -cell, cell), 0.0)
-            t, z = t + step[0], z + step[1]
-        return t, z
-
-    t, z = jax.vmap(locate)(jax.lax.stop_gradient(F), jax.lax.stop_gradient(modB.reshape(nsurf, -1)))
-    value = jax.vmap(lambda Fs, a, b: value_grad_hess(Fs, a, b)[0])(F, t, z)
-    grid = sign * jnp.max(sign * modB.reshape(nsurf, -1), axis=1)
-    return sign * jnp.maximum(sign * value, sign * grid)  # never inside the grid extremum
-
-
 def compute_trapped_fraction(modB: Array, sqrtg: Array, *, n_lambda: int = N_LAMBDA, refine_extrema: bool = False):
     r"""Effective trapped fraction and flux-surface averages per surface.
 
@@ -368,10 +332,11 @@ jax.tree_util.register_dataclass(
 )
 
 
-def _redl_geometry(surfaces, iota, G, I, modB, sqrtg, psi_edge, nfp, n_lambda) -> RedlGeometry:  # noqa: E741
+def _redl_geometry(surfaces, iota, G, I, modB, sqrtg, psi_edge, nfp, n_lambda,  # noqa: E741
+                   refine_extrema=False) -> RedlGeometry:
     """:class:`RedlGeometry` of per-surface profiles and ``|B|``/``sqrt(g)`` grids."""
     Bmin, Bmax, epsilon, fsa_B2, fsa_1overB, f_t = compute_trapped_fraction(
-        modB, sqrtg, n_lambda=n_lambda)
+        modB, sqrtg, n_lambda=n_lambda, refine_extrema=refine_extrema)
     return RedlGeometry(
         surfaces=surfaces, iota=iota, G=G, I=I, R=(G + iota * I) * fsa_1overB,
         epsilon=epsilon, f_t=f_t, fsa_B2=fsa_B2, fsa_1overB=fsa_1overB,
@@ -570,14 +535,8 @@ def _geometry_from_half(hm: _HalfMeshFields, surfaces, *, n_lambda: int,
     I = _interp_half_grid(hm.I, surfaces, hm.s_half)  # noqa: E741 - Boozer I
     modB = _interp_half_grid(hm.bmag, surfaces, hm.s_half)
     sqrtg = _interp_half_grid(hm.w, surfaces, hm.s_half)
-
-    Bmin, Bmax, epsilon, fsa_B2, fsa_1overB, f_t = compute_trapped_fraction(
-        modB, sqrtg, n_lambda=n_lambda, refine_extrema=refine_extrema)
-    R = (G + iota * I) * fsa_1overB
-    return RedlGeometry(
-        surfaces=surfaces, iota=iota, G=G, I=I, R=R, epsilon=epsilon, f_t=f_t,
-        fsa_B2=fsa_B2, fsa_1overB=fsa_1overB, Bmin=Bmin, Bmax=Bmax,
-        psi_edge=-hm.phi_edge, nfp=hm.nfp)
+    return _redl_geometry(surfaces, iota, G, I, modB, sqrtg, -hm.phi_edge, hm.nfp, n_lambda,
+                          refine_extrema=refine_extrema)
 
 
 def redl_geometry_from_state(
@@ -1282,9 +1241,11 @@ def self_consistent_bootstrap(
     ``profile="half_mesh"`` instead iterates a :class:`HalfMeshCurrent`
     (a knot on every half-mesh surface, ``I'(0) = 0``): each step sets
     ``I'`` there to :func:`redl_current_derivative` of the last equilibrium
-    (under-relaxed), with no fit and no ``s_eval``; ``delta`` is the same
-    relative error, on the half-mesh surfaces.  ``input`` is then on that
-    ``line_segment_ip`` profile.
+    (under-relaxed), with no fit (``s_eval`` places only the history's
+    ``f_boot``; ``current_model`` and ``initial_state`` raise); ``delta`` is
+    the same relative error, on the half-mesh surfaces.  ``input`` is then on
+    that ``line_segment_ip`` profile.  The three-term free boundary's tests
+    check its bootstrap rows against this loop.
     ``current_model(equilibrium, s_eval, jr)`` replaces the Redl ``<J.B>``
     ``jr`` [A T/m^2] on ``s_eval`` in step 2, e.g. by a kinetic calculation
     on the solved equilibrium; the loop then converges to that current.
@@ -1305,6 +1266,9 @@ def self_consistent_bootstrap(
     mismatch = RedlBootstrapMismatch(profiles, helicity_n,
                                      surfaces=np.clip(s_eval, 0.05, 0.95))
     if profile == "half_mesh":
+        if current_model is not None or initial_state is not None:
+            raise ValueError("profile='half_mesh' iterates Redl's I' on every half-mesh surface from the deck's "
+                             "own start: current_model and initial_state do not apply")
         return _half_mesh_picard(inp, profiles, helicity_n, mismatch, n_iter=n_iter, tol=tol, relax=relax,
                                  solve_kwargs=solve_kwargs, verbose=verbose)
     if profile != "power_series":

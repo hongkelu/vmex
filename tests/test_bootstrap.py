@@ -772,11 +772,8 @@ def test_current_dof_packing_and_validation():
         opt._current_dof_setup(dataclasses.replace(inp, ncurr=0), 2)
     with pytest.raises(ValueError, match="positive int"):
         opt._current_dof_setup(inp, -1)
-    # knot values of a line-segment profile, as of a spline (a value on every half-mesh surface)
-    segments = dataclasses.replace(inp, pcurr_type="line_segment_ip", ac_aux_s=np.linspace(0.0, 1.0, 5),
-                                   ac_aux_f=np.array([1.0, 2.0, 3.0, 2.0, 0.5]))
-    assert opt._current_dof_setup(segments, 4) == (4, 3.0)
-    np.testing.assert_allclose(opt._pack_current(segments, 4, 3.0)[:4], [1 / 3, 2 / 3, 1.0, 2 / 3])
+    with pytest.raises(ValueError, match="line_segment"):
+        opt._current_dof_setup(dataclasses.replace(inp, pcurr_type="line_segment"), 2)
     with pytest.raises(ValueError, match="current-spline knot"):
         opt._current_dof_setup(
             dataclasses.replace(inp, pcurr_type="cubic_spline_ip"), 2)
@@ -960,6 +957,15 @@ def test_half_mesh_picard_makes_the_current_redls():
     s = np.asarray(hm.s_half)
     inner = (s > 0.1) & (s < 0.9)
     assert np.max(np.abs(jv - jr)[inner]) < 0.05 * np.max(np.abs(jr))
+
+
+def test_half_mesh_picard_refuses_what_it_ignores():
+    """``profile="half_mesh"`` iterates Redl's current from the deck's own start, before any solve."""
+    inp = VmecInput.from_file(DATA_DIR / "input.LandremanPaul2021_QA_beta0p5_bootstrap")
+    profiles = _paper_profiles(1e20, 2e3)
+    for kwargs in (dict(current_model=lambda equilibrium, s, jr: jr), dict(initial_state=object())):
+        with pytest.raises(ValueError, match="do not apply"):
+            bs.self_consistent_bootstrap(inp, profiles, 0, profile="half_mesh", **kwargs)
 
 
 def test_current_derivative_of_any_jdotb_is_redls_for_redl(eq):

@@ -1235,9 +1235,7 @@ _CURTOR_SCALE = 1.0e6
 
 
 def _current_uses_spline(inp: VmecInput) -> bool:
-    """Whether the current profile is given by knot values (``AC_AUX_F``: splines and line segments)."""
-    kind = str(inp.pcurr_type).strip().lower()
-    return "spline" in kind or "line_segment" in kind
+    return "spline" in str(inp.pcurr_type).strip().lower()
 
 
 def _current_values(inp: VmecInput, k: int) -> np.ndarray:
@@ -1289,9 +1287,8 @@ def resample_current_profile(
     n_spline: int,
     *,
     kind: str = "cubic_spline_ip",
-    knots: Any = None,
 ) -> VmecInput:
-    """Represent the current shape on ``n_spline`` spline knots (default: uniform in ``s``; ``knots`` to choose them).
+    """Represent the current shape on ``n_spline`` uniform spline knots.
 
     The existing enclosed-current profile is differentiated and sampled at
     the new knots, so continuation preserves ``I(s)`` before the new knot
@@ -1308,9 +1305,7 @@ def resample_current_profile(
         raise ValueError("kind must be 'cubic_spline_ip' or 'akima_spline_ip'")
     from .profiles import current
 
-    knots = jnp.linspace(0.0, 1.0, n_spline) if knots is None else jnp.asarray(knots, dtype=float)
-    if knots.size != n_spline or float(knots[0]) != 0.0 or float(knots[-1]) != 1.0:
-        raise ValueError("knots must be n_spline values from 0 to 1")
+    knots = jnp.linspace(0.0, 1.0, n_spline)
     # At exactly s=0 and s=1, the generalized derivative of the clamp
     # x = min(|s*bloat|, 1) is not the profile's. Sample the physical
     # one-sided derivatives instead, so resampling at the same knots
@@ -1350,6 +1345,11 @@ def _current_dof_setup(inp: VmecInput, current_dofs: int | None) -> tuple[int, f
         raise ValueError(f"current_dofs must be a positive int, got {current_dofs!r}")
     if int(inp.ncurr) != 1:
         raise ValueError("current_dofs requires ncurr = 1 (prescribed current)")
+    kind = str(inp.pcurr_type).strip().lower()
+    if "line_segment" in kind:
+        raise ValueError(
+            "current_dofs supports AC coefficients or spline knot values, "
+            f"not pcurr_type={inp.pcurr_type!r}")
     source = inp.ac_aux_f if _current_uses_spline(inp) else inp.ac
     size = int(np.asarray([] if source is None else source).size)
     if k > size:

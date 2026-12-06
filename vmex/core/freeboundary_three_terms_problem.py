@@ -284,7 +284,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
     - ``boundary_evaluations``: equilibrium evaluations of the boundary fits.
     - ``linearizations``: Jacobians taken, for the gradients (their polish rounds included) and inside the fits.
     - ``fit_ftol``, ``fit_stalled``, ``fit_radius``, ``fit_max_nfev``: how the solved trials' fits ended (the
-      ``reason`` of the model's fit).  ``fit_as_saved``: a restart's saved boundary taken as it is.
+      ``reason`` of the model's fit).  ``fit_as_saved``: a restart's saved boundary taken as it is (saved at the
+      model's resolution); ``fit_saved``: one saved at another resolution, polished there.
     - ``label_directions``: directions the label rows hold since they were last set at an accepted point.
       ``label_sets``: times they were set at an accepted point, the seed included (the polish also sets them at the
       start of every round).
@@ -317,10 +318,13 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             :class:`BoundaryResidual` term above it is no solution: the trial tries its next start, or is rejected.
             ``config.max_residual`` caps the trials as the standalone solve's ``success`` is.
         ``boundary_start``
-            A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  This is
-            the seed design's boundary as it is, re-fitted only if it misses ``boundary_start_max_residual`` (default
-            ``boundary_max_residual``; a restart on a finer grid starts above a trial's cap, and its polish, not a
-            cold fit, brings it down: a 20 x 20 cold fit does not fit a 32 GB GPU).  It is also
+            A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  Saved at
+            the model's resolution (modes and radial grid), it is the seed design's boundary as it is; saved at
+            another (a ladder's next rung), it is polished there and, under the normal-subspace gauge with
+            ``relabel_every``, re-labelled to the gauge-free root, as every accepted point is.  It is re-fitted only
+            if it misses ``boundary_start_max_residual`` (default ``boundary_max_residual``; a restart on a finer
+            grid starts above a trial's cap, and its polish, not a cold fit, brings it down: a 20 x 20 cold fit does
+            not fit a 32 GB GPU).  It is also
             the start of the fits before the first gradient.  A WOUT's equilibrium also seeds the seed design's solve,
             because the interior state is not unique to the force tolerance.
         ``emit``
@@ -491,7 +495,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self._field_jvp = jax.jit(lambda state, params, x, dx, labels: jax.jvp(
             lambda z: model.rows(state, params, model.labelled(field_from_parameters(z), labels)), (x,), (dx,))[1])
         self._cache, self._rejections, self._anchor = {}, {}, {}
-        self._start, self._start_state = None, None
+        self._start, self._start_state, self._start_as_saved = None, None, False
         if boundary_start is not None:
             from .input import VmecInput
 
@@ -502,8 +506,15 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
 
                 wout = read_wout(boundary_start) if isinstance(boundary_start, (str, Path)) else boundary_start
                 deck, self._start_state = VmecInput.from_wout(wout), state_from_wout(wout, inp=model.fixed)
+                saved_ns = int(wout.ns)
+            else:
+                saved_ns = int(np.asarray(deck.ns_array)[-1])
             fixed = model.fixed
-            if (int(deck.mpol), int(deck.ntor)) != (int(fixed.mpol), int(fixed.ntor)):  # saved at another resolution
+            modes = (int(deck.mpol), int(deck.ntor)) == (int(fixed.mpol), int(fixed.ntor))
+            # the saved boundary is a converged free boundary of its own resolution only: at another one (a ladder's
+            # next rung) it is fitted like any start (and re-labelled, see below), not taken as it is
+            self._start_as_saved = modes and saved_ns == int(np.asarray(fixed.ns_array)[-1])
+            if not modes:  # saved at another resolution
                 deck = deck.change_resolution(mpol=int(fixed.mpol), ntor=int(fixed.ntor))
             self._start = model.coordinates(deck)
         self._start_key = x0.tobytes()
@@ -528,6 +539,11 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         self.accepted, self.accepted_step = _AcceptedPoint(x0.copy()), 0
         super().__init__(x0, names=names, scales=scales, fun=self._value, value_and_grad=self._value_gradient,
                          metadata={"holder": {"failed_trials": 0}})
+        if (model.normal_subspace and self._start is not None and not self._start_as_saved
+                and int(self.method.relabel_every) > 0):
+            # a restart at another resolution (a ladder's next rung) starts at the gauge-free root there, as every
+            # re-labelled accepted point is: its saved boundary was the root of the other resolution
+            _normal_subspace.relabel(self, x0)
 
     def _count(self, name, amount=1):
         self.stats[name] = self.stats.get(name, 0) + amount
@@ -618,7 +634,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             if self.method.trial_near_seed:
                 self._seed_near(anchor["b"], anchor["state"])
         fit, why = None, []  # why: each start's failure, for the rejection reason
-        if self._start is not None and key == self._start_key:  # a restart: the saved boundary as it is
+        if self._start is not None and key == self._start_key:  # a restart: the saved boundary
             # the model's own cold solve of this boundary must not answer for the saved state (a converged
             # fixed-boundary state keeps the m=1 angle its path left it with, so the two differ at finite resolution)
             for memo in (self.model._im._LAST_SOLVE, self.model._im._LAST_REFINED):
@@ -627,7 +643,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             if evaluated is None:
                 why.append("the saved boundary has no certified equilibrium")
             else:
-                fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1, _as_saved=True)
+                # as it is at its own resolution; at another one its polish below converges it there
+                fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1,
+                           **({"_as_saved": True} if self._start_as_saved else {}))
                 if not self._fits(fit, field, self.boundary_start_max_residual):
                     self.stats["boundary_evaluations"] += 1
                     fit = None
@@ -658,7 +676,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             return self._reject(key, "no three-term free boundary at this design point: " + "; ".join(why))
         self.stats["boundary_evaluations"] += fit["nfev"]
         self.stats["linearizations"] += fit.get("njev", 0)
-        self._count(f"fit_{fit.get('reason', 'as_saved')}")  # how the fit ended; the saved boundary has no reason
+        # how the fit ended; a saved boundary has no reason (taken as it is, or polished at another resolution)
+        self._count(f"fit_{fit.get('reason', 'as_saved' if fit.get('_as_saved') else 'saved')}")
         state, mask, params_b = fit["aux"]
         sol = dict(fit, state=state, mask=mask, params=params_b)
         try:  # the polished fit's values: rows with solves of their own (a vacuum iota, say) can fail here too

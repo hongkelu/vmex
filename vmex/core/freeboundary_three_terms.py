@@ -1324,7 +1324,12 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose=Fals
     directional derivative along the step ``v``, ``r_vv = (2/h) ((r(x + h v) - r) / h - J v)``; its damped
     Gauss-Newton solve is the acceleration ``a`` and the step taken is ``v + a / 2`` when ``2 |a| / |v| <= alpha``
     (else ``v`` alone).  A fit along a narrow curved valley, where ``v`` alone leaves the valley past a short
-    length (12 x 12: gain ratios fall from 1 to 0.3 between steps of 3e-5 and 3e-4), then takes longer steps.
+    length (12 x 12: gain ratios fall from 1 to 0.3 between steps of 3e-5 and 3e-4), then takes longer steps.  The
+    gain ratio of ``v + a / 2`` is that of its second-order model ``r + J (v + a / 2) + r_vv / 2``; the radius bounds
+    ``v``.  (Its linear model alone shrank the radius after every step and ended rounds with a false ``"ftol"``,
+    desc-speedups-verdict.md.)  The formula above needs ``J`` at ``x``, which holds only until the first accepted
+    step of a ``fresh`` fit; on a reused ``J`` the second derivative is the central difference
+    ``(r(x + h v) - 2 r + r(x - h v)) / h**2`` (two evaluations).
     """
     J = np.asarray(J)
     if not np.all(np.isfinite(J)):
@@ -1367,17 +1372,29 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose=Fals
             reason = "radius"
             break
         x_new = x + (Vt.T @ z) / norms
-        if geodesic is not None:  # the curvature of the rows along the step (one evaluation), as a correction
-            h = 0.1
+        if geodesic is not None:  # the curvature of the rows along the step, as a correction
+            h, r_vv = 0.1, None
             probe = evaluate(x + h * (Vt.T @ z) / norms)
             nfev += 1
             if probe is not None and np.all(np.isfinite(probe[0])):
-                r_vv = (2.0 / h) * ((np.asarray(probe[0]) - r) / h - U @ (sv * z))
+                if fresh and not accepted:  # J is the Jacobian at x: one evaluation
+                    r_vv = (2.0 / h) * ((np.asarray(probe[0]) - r) / h - U @ (sv * z))
+                elif nfev < max_nfev:  # a reused J would put its own error (times 2 / h) in r_vv: a central difference
+                    back = evaluate(x - h * (Vt.T @ z) / norms)
+                    nfev += 1
+                    if back is not None and np.all(np.isfinite(back[0])):
+                        r_vv = (np.asarray(probe[0]) - 2.0 * r + np.asarray(back[0])) / h**2
+            if r_vv is not None:
                 a = -(sv / (sv**2 + lam)) * (U.T @ r_vv)
                 if 2.0 * np.linalg.norm(a) <= float(geodesic) * max(length, 1e-300):
-                    z = z + 0.5 * a  # the gain ratio below then measures the corrected step on the same linear model
-                    x_new, length = x + (Vt.T @ z) / norms, np.linalg.norm(z)
-                    predicted = cost - 0.5 * (r @ r - g @ g + np.sum((g + sv * z) ** 2))
+                    # the step v + a / 2 is scored on its second-order model r + J (v + a / 2) + r_vv / 2 (its
+                    # curvature is r_vv to leading order); the radius still bounds v.  The linear model alone (as
+                    # before) counts the curvature the correction removes as a failed prediction, so the radius
+                    # collapsed and a round ended "converged" short of its root; v's linear model leaves out the
+                    # residual's own share of the curvature, which matters in a fit with a nonzero residual.
+                    d = z + 0.5 * a
+                    second = r + U @ (sv * d) + 0.5 * r_vv
+                    x_new, predicted = x + (Vt.T @ d) / norms, cost - 0.5 * second @ second
             if nfev >= max_nfev:
                 break
         got = evaluate(x_new)

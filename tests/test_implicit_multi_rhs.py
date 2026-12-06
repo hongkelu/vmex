@@ -338,6 +338,9 @@ def test_probe_workers_give_the_single_program_bands(workers):
 
 def test_probe_workers_default_to_the_cpus_of_a_cpu_device_and_validate(monkeypatch):
     cfg, arguments = _factor_arguments()
+    # a CPU device by name: on a GPU host the default backend is the GPU, whose probes run in one program
+    cpu = jax.devices("cpu")[0]
+    cfg, arguments = dataclasses.replace(cfg, device=cpu), jax.device_put(arguments, cpu)
     with pytest.raises(ValueError, match="probe_workers"):
         im.set_probe_workers(cfg, 0)
     im.set_probe_workers(cfg, 1)

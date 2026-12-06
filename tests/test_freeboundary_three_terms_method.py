@@ -40,6 +40,24 @@ def test_method_defaults_and_validation():
             ThreeTermsMethod(**bad)
 
 
+def test_problem_progress_lines_go_through_emit():
+    """``ThreeTermsMethod(verbose=True)`` writes the problem's progress lines through its ``emit`` (``from_loss``'s,
+    ``emit_flushed`` by default), and a quiet method writes none."""
+    import inspect
+
+    from vmex.core.printing import emit_flushed
+
+    for build in (ThreeTermsFreeBoundaryProblem.from_loss, ThreeTermsFreeBoundaryProblem.__init__):
+        assert inspect.signature(build).parameters["emit"].default is emit_flushed
+    lines = []
+    problem = object.__new__(ThreeTermsFreeBoundaryProblem)
+    problem.method, problem.emit = ThreeTermsMethod(verbose=True), lines.append
+    problem._log("[trial] predicted boundary change 1.000e-03")
+    problem.method = ThreeTermsMethod()
+    problem._log("[trial] quiet")
+    assert lines == ["[trial] predicted boundary change 1.000e-03"]
+
+
 def _linear(values, gradients, noise=None, x=(0.0, 0.0)):
     return dict(x=np.asarray(x, dtype=float), values=np.asarray(values, dtype=float),
                 jacobian=np.asarray(gradients, dtype=float), noise=None if noise is None else np.asarray(noise))

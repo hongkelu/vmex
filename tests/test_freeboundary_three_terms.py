@@ -122,6 +122,11 @@ def test_three_terms_config_validates_and_follows_the_deck(tmp_path):
     # at weight 0 every labelling is the no-label model
     assert all(vj.ThreeTermsConfig(labelling=name, label_weight=0.0).model_options() == options
                for name in ("anchored", "flat_arc"))
+    # the fields split into the model's settings and the standalone solve's, which the single-stage problem ignores
+    config = vj.ThreeTermsConfig(start="deck", ftol=1e-6, max_nfev=7, max_residual=2e-2)
+    assert config.solve_options() == dict(start="deck", ftol=1e-6, jacobian_ftol=1e-2, max_nfev=7, max_residual=2e-2)
+    assert set(config.solve_options()) == set(fvc.SOLVE_FIELDS)
+    assert config.model_options() == vj.ThreeTermsConfig().model_options()
     inp = _deck("input.LandremanPaul2021_QA_lowres", 3, 11)
     assert fvc.resolve_three_terms(None, inp) is None and fvc.resolve_three_terms(True, inp) == vj.ThreeTermsConfig()
     assert inp.three_terms_labelling == "flat_arc"
@@ -207,8 +212,15 @@ def test_levenberg_marquardt_finish():
 
     J = np.vstack([np.eye(3), 0.1 * np.array([target[1], target[0], 0.0])])
     x0 = np.zeros(3)
-    out = fvc._levenberg_marquardt(evaluate, x0, rows(x0), "aux", J, ftol=1e-12, max_nfev=50, verbose=1)
+    lines = []
+    out = fvc._levenberg_marquardt(evaluate, x0, rows(x0), "aux", J, ftol=1e-12, max_nfev=50, verbose=True,
+                                   emit=lines.append)
     assert out["converged"] and out["reason"] == "ftol" and out["accepted"] >= 1
+    # verbose reports every step through emit, nothing without it
+    assert len(lines) == out["nfev"] - 1 and lines[0].startswith("Levenberg-Marquardt step 1: |step|")
+    quiet = []
+    fvc._levenberg_marquardt(evaluate, x0, rows(x0), "aux", J, ftol=1e-12, max_nfev=50, emit=quiet.append)
+    assert quiet == []
     np.testing.assert_allclose(out["x"], target, atol=1e-5)
     # a step that fails to solve shrinks the radius, a budget of one evaluation stops at once
     failed = fvc._levenberg_marquardt(lambda x: None, x0, rows(x0), "aux", J, ftol=1e-12, max_nfev=30,
@@ -221,6 +233,21 @@ def test_levenberg_marquardt_finish():
     stale = fvc._levenberg_marquardt(evaluate, x0, rows(x0), "aux", np.vstack([np.eye(3), np.ones(3)]) * 40,
                                      ftol=1e-14, max_nfev=200, verbose=0)
     assert stale["reason"] in ("stalled", "radius") and stale["nfev"] < 200
+
+
+def test_chunked_forward_jacobian_matches_jacfwd():
+    """The label rows' forward-mode Jacobians (SOLVAX's chunked map, :data:`JACFWD_CHUNK` directions a batch) are
+    ``jax.jacfwd``'s, including a direction count that is not a multiple of the chunk."""
+    inp = vj.VmecInput.from_file(DATA / "input.LandremanPaul2021_QA_lowres").change_resolution(mpol=5, ntor=5)
+    max_mode = 5
+    x = jnp.asarray(opt.pack_boundary(inp, max_mode, vary_major_radius=True), dtype=float)
+
+    def arc(z):
+        return fvc._arc_label(inp)(*opt.boundary_arrays_from_x(inp, z, max_mode, vary_major_radius=True)[:2])
+
+    np.testing.assert_allclose(fvc._jacfwd(arc)(x), jax.jacfwd(arc)(x), rtol=0, atol=1e-13)
+    A, B = fvc._displacement_metrics(inp, np.asarray(x), max_mode)
+    assert A.shape == B.shape == (x.size, x.size) and np.all(np.diag(A) <= np.diag(B) * (1 + 1e-12))
 
 
 def test_coil_net_current_is_the_circulation_around_the_axis():

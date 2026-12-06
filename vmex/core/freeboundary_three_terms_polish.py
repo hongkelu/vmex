@@ -50,6 +50,7 @@ import jax.numpy as jnp
 
 from . import freeboundary_three_terms as _fb
 from .errors import TrialRejectedError
+from .printing import emit_flushed
 
 
 def _bidiag_basis(A, AT, rhs, k, stop=0.0, kmin=10):
@@ -300,8 +301,8 @@ def hybrid_polish(problem, x, sol):
 
 
 def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_ftol=1e-2, max_nfev=60,
-                       slow_cost=None, rounds=40, verbose=0, log=None, refresh_gain=None, carry="last",
-                       geodesic=None, settled=None):
+                       slow_cost=None, rounds=40, verbose=False, emit=emit_flushed, log=None, refresh_gain=None,
+                       carry="last", geodesic=None, settled=None):
     """The cold fit of ``model`` (no Jacobian given) as rounds of Levenberg-Marquardt steps (module docstring).
 
     At most ``rounds`` fresh Jacobians; the fit ends at ``jacobian_ftol`` (a round that converged) or when a round
@@ -309,7 +310,8 @@ def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_fto
     moved).  ``refresh_gain``, ``carry`` and ``geodesic`` go to every round (:func:`_levenberg_marquardt`; off and ``"last"`` by
     default); a round ended by ``refresh_gain`` is not a converged one.  ``settled(x, rows, aux)``, called after every
     round that moved, ends the fit there (reason ``"settled"``, not converged; no final Jacobian or finishing steps)
-    when it returns true.  Returns
+    when it returns true.  ``verbose`` reports every Levenberg-Marquardt step through ``emit``; ``log``, if given,
+    receives the fit's one-line summary (``[cold fit] ...``).  Returns
     :meth:`~vmex.core.freeboundary_three_terms.ThreeTermsModel.solve_boundary`'s dictionary."""
     t0 = time.time()
     slow_cost = _fb.LM_SLOW_COST if slow_cost is None else slow_cost
@@ -323,7 +325,7 @@ def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_fto
         J, _, _, aux = model.linearize(x, aux, field)
         njev += 1
         out = _fb._levenberg_marquardt(lambda z: model.evaluate(z, params, field), x, r, aux, J,
-                                       ftol=max(ftol, jacobian_ftol), max_nfev=max_nfev, verbose=verbose,
+                                       ftol=max(ftol, jacobian_ftol), max_nfev=max_nfev, verbose=verbose, emit=emit,
                                        radius=model._radius, fresh=True, slow_cost=slow_cost,
                                        refresh_gain=refresh_gain, carry=carry, geodesic=geodesic)
         model._radius = out["radius"]
@@ -341,7 +343,8 @@ def cold_fit_in_rounds(model, params, field, *, x0=None, ftol=1e-4, jacobian_fto
         J = model.linearize(x, aux, field)[0]
         njev += 1
     fine = _fb._levenberg_marquardt(lambda z: model.evaluate(z, params, field), x, r, aux, J, ftol=ftol,
-                                    max_nfev=max_nfev, verbose=verbose, radius=model._radius, slow_cost=slow_cost,
+                                    max_nfev=max_nfev, verbose=verbose, emit=emit, radius=model._radius,
+                                    slow_cost=slow_cost,
                                     geodesic=geodesic)
     model._radius = fine["radius"]
     if log is not None:

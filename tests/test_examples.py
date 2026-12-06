@@ -121,7 +121,7 @@ UNTESTED_EXAMPLES = {
     "examples/near_axis_initial_guess.py": "requires optional qsc or qicna; checked separately with both packages",
     "examples/drift_surfaces.py": "drives drift_surfaces_from_boozer, which has its own unit tests",
     "examples/optimization/single_stage_optimization_pwO.py": "requires the full vacuum optimization; joint numerical/physics validation is separate",
-    "examples/optimization/single_stage_free_boundary_optimization_three_term.py": "the campaign driver of the three-term single stage (GPU hours per case); its problem is the tested three_terms example's",
+    "examples/optimization/single_stage_free_boundary_optimization_three_term.py": "the command-line campaign driver of the three-term single stage (GPU hours per case); its problem is the tested three_terms example's",
     "examples/mirror/pleiades_mirror_reference.py": "needs an external Pleiades checkout",
     "examples/mirror/stellarator_mirror_hybrid.py": "mirror hybrid, covered by tests/mirror",
         "examples/plot_optimized_families.py": "plots families produced by the tested optimization examples",
@@ -262,6 +262,13 @@ _NO_OUTPUT_NAME = {
 }
 
 
+#: Command-line drivers shipped beside the examples, exempt from the flat template: their flags (argparse) and
+#: ``__main__`` guard are their interface, and their runs are not examples (each is in ``UNTESTED_EXAMPLES``).
+_CLI_DRIVERS = {
+    "examples/optimization/single_stage_free_boundary_optimization_three_term.py",
+}
+
+
 def test_examples_follow_the_flat_template() -> None:
     """Examples are flat scripts: no argparse, no ``__main__``, one smoke switch.
 
@@ -270,7 +277,10 @@ def test_examples_follow_the_flat_template() -> None:
     smoke budget has a single, visible place.
     """
     problems = {}
+    assert _CLI_DRIVERS <= set(UNTESTED_EXAMPLES), "a command-line driver must be listed as untested, with its reason"
     for script in _shipped_examples():
+        if str(script.relative_to(REPO)) in _CLI_DRIVERS:
+            continue
         tree = ast.parse(script.read_text())
         found = []
         for node in ast.walk(tree):

@@ -286,7 +286,8 @@ def test_vacuum_iota_of_a_vacuum_equilibrium_is_its_own_iota():
     """``vacuum_iota`` re-solves a boundary without pressure or current: for a vacuum deck's boundary that is
     the deck's own implicit solve, so it returns that equilibrium's axis, half-mesh and edge |iota|, with a
     finite reverse-mode derivative in the boundary.  (The implicit solve and ``solve_equilibrium`` of this
-    deck differ by 1.5e-4 in iota, both converged to ftol 1e-13.)"""
+    deck differ by 1.5e-4 in iota, both converged to ftol 1e-13.)  ``vacuum_iota`` solves to ftol 1e-15 with
+    ``refine_tol`` 1e-3, so the deck's own solve here does too (at the deck's 1e-13 the two differ by 1.4e-4)."""
     from vmex.core import implicit as imp
     from vmex.core.statephysics import _iotas_half
 
@@ -296,7 +297,11 @@ def test_vacuum_iota_of_a_vacuum_equilibrium_is_its_own_iota():
     device = jax.devices()[0]
     params = imp.params_from_input(inp, device=device)
     values = np.asarray(iota(params.rbc, params.zbs))
-    cfg = imp.make_config(inp, multigrid=True, device=device)
+    ftol = np.array(inp.ftol_array, dtype=float).ravel()
+    ftol[-1] = min(float(ftol[-1]), 1e-15)
+    deck = dataclasses.replace(inp, ftol_array=ftol)
+    params = imp.params_from_input(deck, device=device)
+    cfg = dataclasses.replace(imp.make_config(deck, multigrid=True, device=device), refine_tol=1e-3)
     state = imp.solve_implicit(params, cfg)
     runtime = imp.runtime_from_params(params, cfg)
     half = np.abs(np.asarray(_iotas_half(state, runtime))[1:])

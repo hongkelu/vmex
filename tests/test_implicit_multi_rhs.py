@@ -636,3 +636,51 @@ def test_block_factor_backends_agree_and_auto_follows_the_platform(monkeypatch):
     assert original(None, None, None, dataclasses.replace(cfg, device=None)) == "thomas"
     with jax.default_device(jax.devices("cpu")[0]):
         assert original(None, None, None, dataclasses.replace(cfg, device=None)) == "thomas"
+
+
+def test_large_system_path_is_solvax_block_thomas(monkeypatch):
+    """Past ``_CYCLIC_REDUCTION_MAX_BYTES`` (forced here) the bands are built in pieces, factored one block row per
+    program and solved reading the blocks in place: solvax's normalized block Thomas, to round-off."""
+    rng = np.random.default_rng(0)
+    ns, m = 6, 4
+    lower = jnp.asarray(rng.normal(size=(ns, m, m))).at[0].set(0.0)
+    upper = jnp.asarray(rng.normal(size=(ns, m, m))).at[-1].set(0.0)
+    diagonal = jnp.asarray(rng.normal(size=(ns, m, m)) + 8.0 * np.eye(m))
+    reference = im.block_thomas_factor(lower, diagonal, upper, normalized=True)
+    staged = im._blockwise_normalized_factor(jnp.array(lower), jnp.array(diagonal), jnp.array(upper))  # donated
+    np.testing.assert_array_equal(staged[1], reference[1])  # pivots
+    for found, expected in zip((staged[0], staged[2], staged[3]), (reference[0], reference[2], reference[3])):
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-13 * np.abs(np.asarray(expected)).max())
+
+    cfg, arguments = _factor_arguments()
+    whole = im._refine_block_factor_core(*arguments, cfg)  # the single program (a small system)
+    monkeypatch.setattr(im, "_CYCLIC_REDUCTION_MAX_BYTES", 0)  # every system large
+    monkeypatch.setattr(im, "_LARGE_PROBE_BYTES", 1)  # the bands built one column at a time
+    factors, row_scale, column_scale, *raw = im._staged_block_factor(*arguments, cfg)
+    assert raw == [None, None, None]
+    np.testing.assert_allclose(row_scale, whole[1], rtol=1e-12)
+    np.testing.assert_allclose(column_scale, whole[2], rtol=1e-12)
+    rhs = jnp.asarray(rng.normal(size=(*np.shape(row_scale), 2)))
+    for transpose in (False, True):
+        expected = np.asarray(im.block_thomas_solve(whole[0], rhs, transpose=transpose))
+        found = np.asarray(im._block_solve(factors, rhs, transpose))  # the in-place solve
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-9 * np.abs(expected).max())
+
+
+def test_batched_right_hand_sides_give_the_one_at_a_time_responses():
+    """``rhs_chunk_size`` batches the parameter JVPs of the tangent responses; ``None`` (upstream's ``lax.map``)
+    forms them one at a time.  Both give the same columns."""
+    inp, cfg, p0 = _small_solovev_setup()
+    state, mask = im.solve_implicit_with_aux(p0, cfg)
+    zero = jax.tree.map(jnp.zeros_like, p0)
+    tangents = [dataclasses.replace(zero, rbc=zero.rbc.at[inp.ntor, m].set(1.0)) for m in (1, 2)]
+    tangents.append(dataclasses.replace(zero, pres_scale=jnp.ones_like(zero.pres_scale)))
+    batch = jax.tree.map(lambda *x: jnp.stack(x), *tangents)
+    kwargs = dict(active_fields=im._active_state_fields(cfg), probe_chunk_size=4, response_chunk_size=2,
+                  certify_rtol=1e-10)
+    single, report = im._implicit_evolved_tangent_multi_rhs(p0, cfg, state, mask, batch, **kwargs)
+    batched, _ = im._implicit_evolved_tangent_multi_rhs(p0, cfg, state, mask, batch, rhs_chunk_size=2, **kwargs)
+    assert np.all(np.asarray(report.converged))
+    for found, expected in zip(jax.tree.leaves(batched), jax.tree.leaves(single)):
+        scale = max(np.abs(np.asarray(expected)).max(), 1e-300)
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-11 * scale)

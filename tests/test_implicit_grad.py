@@ -478,7 +478,7 @@ def _cancelling_block_system(ns=5, bs=2):
     return system, pullback, jnp.tile(jnp.array([1.0, -1.0]), (ns, 1))
 
 
-def test_block_adjoint_acceptance_stops_at_the_roundoff_of_the_residual():
+def test_block_adjoint_acceptance_stops_at_the_roundoff_of_the_residual(monkeypatch):
     """A block adjoint at round-off is accepted however small its rhs is.
 
     ``adjoint_tol = 1e-11`` once rejected the adjoint of ``wb`` (nfp2_QA, ns 31:
@@ -504,19 +504,27 @@ def test_block_adjoint_acceptance_stops_at_the_roundoff_of_the_residual():
     assert float(loose) == pytest.approx(
         im._ADJOINT_RESIDUAL_SLACK * 1.0e-2 * float(im._tree_norm(b)))
 
-    def near(mu):  # the factored system 1 % off the true one: refinement converges onto the true one's multiplier
+    def wrong(mu):  # a pullback of a different system than the factored one
         return 1.01 * pullback(mu)
-
-    mu_near, near_residual, near_tolerance = im._block_adjoint(system, near, b, cfg, 1.0e-11)
-    assert float(near_residual) <= float(near_tolerance)
-    assert float(im._tree_norm(jax.tree.map(jnp.subtract, mu_near, jax.tree.map(lambda m: m / 1.01, mu_true)))) \
-        < 1.0e-5 * float(im._tree_norm(mu_true))  # at the round-off of this ill-conditioned (cancelling) system
-
-    def wrong(mu):  # a pullback of a different system than the factored one: refinement cannot converge
-        return 2.0 * pullback(mu)
 
     _, bad_residual, bad_tolerance = im._block_adjoint(system, wrong, b, cfg, 1.0e-11)
     assert float(bad_residual) > float(bad_tolerance)
+
+    # Off by 1e-4 (a factorization's error times the conditioning at the borderline), one pass misses the
+    # certificate of a well-scaled rhs; each pass cuts the defect 1e4-fold, so further passes run and converge onto
+    # the multiplier of the pullback's own system.
+    def near(mu):
+        return (1.0 + 1.0e-4) * exact(mu)
+
+    ones = jnp.ones_like(mu_true)
+    b_near = exact(ones)
+    monkeypatch.setattr(im, "_ADJOINT_REFINE_PASSES", 1)
+    _, one_residual, one_tolerance = im._block_adjoint(system, near, b_near, cfg, 1.0e-11)
+    assert float(one_residual) > float(one_tolerance)
+    monkeypatch.undo()
+    mu_near, near_residual, near_tolerance = im._block_adjoint(system, near, b_near, cfg, 1.0e-11)
+    assert float(near_residual) <= float(near_tolerance)
+    assert float(im._tree_norm(mu_near - ones / (1.0 + 1.0e-4))) < 1.0e-5 * float(im._tree_norm(ones))
 
 
 def test_adjoint_tolerance_change_reuses_every_executable(solovev):

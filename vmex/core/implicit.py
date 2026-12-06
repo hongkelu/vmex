@@ -2848,6 +2848,11 @@ def _pin_concrete(cfg: ImplicitConfig, tree):
 _ADJOINT_RESIDUAL_SLACK = 10.0
 #: Refinement passes of the block adjoint at most (:func:`_block_adjoint`); the first always runs.
 _ADJOINT_REFINE_PASSES = 4
+#: A refinement pass beyond the first runs only after a pass that cut the defect at least this much
+#: (:func:`_block_adjoint`).  A factorization of the pullback's own system cuts it by about its error times the
+#: conditioning (1e-5 where one pass stops just above the certificate); one of a system 1 % off cuts it only
+#: 100-fold, and its multiplier is rejected after one pass, as with a single pass.
+_ADJOINT_REFINE_CONTRACTION = 1.0e-3
 
 
 def _adjoint_acceptance(cfg: ImplicitConfig, b_norm, rtol=None):
@@ -3246,6 +3251,14 @@ def _colored_bands(operator, pack, unpack, project, ns, block_size, dtype, chunk
     return lower.at[0].set(0.0), diagonal, upper.at[-1].set(0.0)
 
 
+# Large block systems (_large_bands: past 2 GiB of cyclic-reduction tree) are built, factored and solved for memory:
+# the bands in pieces (_staged_raw_bands), factored by Thomas one block row per program in their own buffers
+# (_blockwise_normalized_factor) and solved reading the blocks in place (_indexed_normalized_solve).  The
+# arithmetic is solvax's normalized block Thomas (block_thomas_factor / block_thomas_solve); what is local is the
+# schedule (host-driven programs with donated buffers), which keeps 16 x 16 to 20 x 20 modes on 101 surfaces on a
+# 32 GB GPU.  Every system below the threshold, i.e. every one upstream's tests build, takes the single-program
+# path unchanged.
+
 #: Largest piece of one color's probe responses the staged band build holds at a time (:func:`_staged_raw_bands`).
 _LARGE_PROBE_BYTES = 2**30
 
@@ -3553,7 +3566,6 @@ def _indexed_normalized_solve(factors, rhs: Array, transpose: bool = False) -> A
     """
     delta_lu, delta_piv, coupling, upper = factors
     n = rhs.shape[0]
-    trans = 1 if transpose else 0
     fdt, work = delta_lu.dtype, jnp.result_type(rhs, coupling)
     read = lambda values, index: jax.lax.dynamic_index_in_dim(values, index, axis=0, keepdims=False)  # noqa: E731
     write = lambda values, block, index: jax.lax.dynamic_update_index_in_dim(  # noqa: E731
@@ -3606,8 +3618,10 @@ def _indexed_normalized_solve(factors, rhs: Array, transpose: bool = False) -> A
 
 
 def _block_solve(factors, rhs: Array, transpose: bool = False) -> Array:
-    """:func:`solvax.block_thomas_solve`, through :func:`_indexed_normalized_solve` for normalized factors."""
-    if isinstance(factors, NormalizedBlockTridiagFactors):
+    """:func:`solvax.block_thomas_solve`, through :func:`_indexed_normalized_solve` for the normalized factors of
+    a large system (:func:`_large_bands`), whose relaid-out copy would not fit beside them."""
+    if isinstance(factors, NormalizedBlockTridiagFactors) and _large_bands(
+            factors.delta_lu.shape[0], factors.delta_lu.shape[-1], factors.delta_lu.dtype):
         return _indexed_normalized_solve(factors, rhs, transpose)
     return block_thomas_solve(factors, rhs, transpose=transpose)
 
@@ -3658,6 +3672,7 @@ def _implicit_evolved_tangent_multi_rhs(
     certify_rtol: float | None = None,
     certify_maxiter: int | None = None,
     bands: tuple | None = None,
+    rhs_chunk_size: int | None = None,
 ) -> tuple[SpectralState, LinearResponseReport]:
     """State responses ``dz_j = -(dF/dz)^{-1} dF/dp t_j`` of every tangent.
 
@@ -3667,6 +3682,13 @@ def _implicit_evolved_tangent_multi_rhs(
     direct solve already lands costs one matvec; one it misses converges in
     a few preconditioned iterations.  The raw operator is the one the columns
     are consumed through, so the certificate needs no second formulation.
+
+    ``rhs_chunk_size`` (default ``None``: one at a time, by ``lax.map``)
+    batches the right-hand sides' parameter JVPs that many at a time, vmapped
+    within a batch: faster, but jaxlib 0.6.2 (still allowed on Python < 3.11)
+    miscompiles the batched JVP.  The three-term free boundary sets it; its
+    Jacobian columns are checked against finite differences on the jaxlib the
+    tests run.
     """
     frozen = jax.lax.stop_gradient(x_star)
     system = _raw_block_system(
@@ -3695,6 +3717,14 @@ def _implicit_evolved_tangent_multi_rhs(
         return solution, _linear_response_report(
             krylov, rhs, cfg, rtol=certify_rtol)
 
+    def by_rhs_chunks(fun, batch):
+        # lax.map, not vmap, unless the caller asks for batches: jaxlib 0.6.2's
+        # algebraic simplifier miscompiles the batched parameter JVP (wrong
+        # right-hand sides, silently wrong Jacobian).
+        if rhs_chunk_size is None:
+            return jax.lax.map(fun, batch)
+        return chunk_map(fun, batch, chunk_size=max(1, int(rhs_chunk_size)))
+
     chunk = max(1, int(response_chunk_size))
     if _large_bands(cfg.resolution.ns, len(active_fields) * int(dof_mask.R_cos.shape[1]), frozen.R_cos.dtype):
         # A large system solves each column to its certificate in turn: no batch of every right-hand side and
@@ -3704,10 +3734,8 @@ def _implicit_evolved_tangent_multi_rhs(
             initial = _raw_block_solve(system, jax.tree.map(lambda a: a[None], rhs), cfg)[0]
             return correct((rhs, jax.tree.map(lambda a: a[0], initial)))
 
-        return chunk_map(column, tangent_batch, chunk_size=chunk)
-    # The right-hand sides in chunks too: one batch of every direction holds a
-    # force linearization per direction at once (14.6 GiB for 255 at 8 x 8).
-    rhs_batch = chunk_map(raw_rhs, tangent_batch, chunk_size=chunk)
+        return by_rhs_chunks(column, tangent_batch)
+    rhs_batch = by_rhs_chunks(raw_rhs, tangent_batch)
     initial, _ = _raw_block_solve(system, rhs_batch, cfg)
 
     # The caller decides how to handle a missed certificate. Public optimizer
@@ -3827,6 +3855,14 @@ def _block_adjoint(system: _RawBlockSystem, pullback: Callable,
     ``b`` is small against ``J^-T b`` (an objective that is stationary at the
     equilibrium, such as ``wb``): the residual stops at round-off and the
     solve used to fall through to a GCROT run that stalls.
+
+    Where one pass misses the certificate but cut the defect at least
+    :data:`_ADJOINT_REFINE_CONTRACTION`-fold, further passes run (at most
+    :data:`_ADJOINT_REFINE_PASSES` in all): the factorization's error times
+    the conditioning was borderline (the 12 x 12 free-boundary adjoint on
+    stored factors: certified in one run, missed in another at the same point,
+    then NaN-poisoned).  A pullback of a system other than the factored one
+    contracts less and is still rejected after one pass.
     """
     def defect(mu):
         return jax.tree.map(jnp.subtract, b, system.project(pullback(mu)))
@@ -3834,20 +3870,20 @@ def _block_adjoint(system: _RawBlockSystem, pullback: Callable,
     def acceptance(mu):
         return jnp.maximum(_adjoint_acceptance(cfg, _tree_norm(b), tol), _residual_roundoff(system, mu))
 
-    # Iterative refinement to the certificate: one pass reaches it as a rule, but where the factorization's error
-    # times the conditioning is borderline it stops just above (the 12x12 free-boundary adjoint on stored factors:
-    # certified in one run, missed in another at the same point, then NaN-poisoned). Further passes run only then.
     def keep_refining(carry):
-        k, mu, d = carry
-        return (k < 1) | ((k < _ADJOINT_REFINE_PASSES) & (_tree_norm(d) > acceptance(mu)))
+        k, mu, d, previous = carry
+        norm = _tree_norm(d)
+        return (k < 1) | ((k < _ADJOINT_REFINE_PASSES) & (norm > acceptance(mu))
+                          & (norm <= _ADJOINT_REFINE_CONTRACTION * previous))
 
     def refine(carry):
-        k, mu, d = carry
+        k, mu, d, _ = carry
         mu = jax.tree.map(jnp.add, mu, _raw_block_apply(system, d, transpose=True))
-        return k + 1, mu, defect(mu)
+        return k + 1, mu, defect(mu), _tree_norm(d)
 
     mu = _raw_block_apply(system, b, transpose=True)
-    _, mu, d = jax.lax.while_loop(keep_refining, refine, (jnp.zeros((), jnp.int32), mu, defect(mu)))
+    d = defect(mu)
+    _, mu, d, _ = jax.lax.while_loop(keep_refining, refine, (jnp.zeros((), jnp.int32), mu, d, _tree_norm(d)))
     return mu, _tree_norm(d), acceptance(mu)
 
 

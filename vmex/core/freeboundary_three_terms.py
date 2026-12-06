@@ -92,6 +92,13 @@ def _fingerprint(*trees) -> str:
 #: Columns of a large system's Jacobian solved and pushed at a time (ThreeTermsModel.linearize).
 _LARGE_TANGENT_SLICE = 256
 
+#: Jacobian columns pushed through the interface rows at once (ThreeTermsModel.push_batch, its first try; a batch
+#: that runs out of memory is halved, _fitting_push).  The push is ~95 % of a Jacobian, nearly all of it the virtual
+#: casing.  A 12 x 12 ns51 re-label Jacobian (575 columns, one 32 GB GPU): 85.6 s at 4 columns a batch, 79.9 s at 8,
+#: 73.0 s at 16; 32 did not fit and fell back to 16 (72.8 s); identical columns (8e-16).  ``chunk`` sizes the rest
+#: (probe and response batches of the pullbacks) as before.
+PUSH_BATCH = 16
+
 
 def _interface_terms(inp, state, external_field, *, runtime, nphi, ntheta, digits, precision, p_edge):
     """Rows and weights of :func:`boundary_residual`, plus the boundary points ``(3, nphi, ntheta)``."""
@@ -663,6 +670,7 @@ class ThreeTermsModel:
             self.x0 = np.r_[self.x0, self.bootstrap.x0]
             self.x_scale = np.r_[self.x_scale, self.bootstrap.x_scale]
         self.chunk = int(chunk)
+        self.push_batch = PUSH_BATCH  # the Jacobian push's first batch (_fitting_push halves it on OOM)
 
         def with_boundary(params, x):
             if not self.fixed_boundary:
@@ -1107,13 +1115,13 @@ class ThreeTermsModel:
         return columns, dz, batch, aux
 
     def _fitting_push(self, state, mask, params, dz, batch, field):
-        """The interface rows' columns along ``dz`` (:attr:`_push_rows`) in the largest batch, ``chunk`` at most, that
-        the device holds: a batch that runs out of memory is halved and pushed again.  The batch's virtual-casing
-        tangents dominate: 1.8 GiB a column at 20 x 20 with a 64-point interface grid, where 4 did not fit beside
-        the rest.  The batch that fitted is kept per shape of the pushed columns."""
+        """The interface rows' columns along ``dz`` (:attr:`_push_rows`) in the largest batch, :attr:`push_batch`
+        (:data:`PUSH_BATCH`) at most, that the device holds: a batch that runs out of memory is halved and pushed
+        again.  The batch's virtual-casing tangents dominate: 1.8 GiB a column at 20 x 20 with a 64-point interface
+        grid, where 4 did not fit beside the rest.  The batch that fitted is kept per shape of the pushed columns."""
         args = (state, mask, params, dz, batch, field)
         key = tuple((tuple(a.shape), str(a.dtype)) for a in jax.tree.leaves((dz, batch)))
-        size = self._push_batch.get(key, int(self.chunk))
+        size = self._push_batch.get(key, int(self.push_batch))
         while True:
             try:
                 columns = np.asarray(self._push_rows_in(size)(*args))  # synchronous: an allocation failure lands here

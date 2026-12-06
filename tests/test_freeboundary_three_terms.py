@@ -235,6 +235,32 @@ def test_levenberg_marquardt_finish():
     assert stale["reason"] in ("stalled", "radius") and stale["nfev"] < 200
 
 
+def test_levenberg_marquardt_geodesic_step_is_scored_on_its_second_order_model():
+    """A geodesic-accelerated step ``v + a / 2`` is scored on its own second-order model.  On quadratic rows with a
+    nonzero residual and a fresh Jacobian (the curvature estimate is then exact), its gain ratio is close to 1, where
+    the linear model of the step (``v``'s or ``v + a / 2``'s) misses the curvature and reads a poor step."""
+    c = 0.3
+
+    def rows(x):
+        return np.r_[x[0] - 1.0, x[1] - 2.0, c * (x[0] ** 2 + x[1] ** 2) - 0.4]
+
+    seen, lines = [], []
+
+    def evaluate(x):
+        seen.append(np.array(x))
+        return rows(x), "aux"
+
+    x0 = np.array([0.02, 0.02])
+    J0 = np.array([[1.0, 0.0], [0.0, 1.0], [2 * c * x0[0], 2 * c * x0[1]]])  # the Jacobian at x0
+    out = fvc._levenberg_marquardt(evaluate, x0, rows(x0), "aux", J0, ftol=1e-14, max_nfev=3, verbose=True,
+                                   emit=lines.append, fresh=True, geodesic=0.75)
+    first_order = x0 - np.linalg.lstsq(J0, rows(x0), rcond=None)[0]
+    rho = float(lines[0].split("gain ratio ")[1].split()[0])
+    print(f"[geodesic test] gain ratio {rho}, step {seen[1] - x0}, first-order {first_order - x0}")
+    assert len(seen) == 2 and not np.allclose(seen[1], first_order)  # the probe, then the accelerated step
+    assert 0.95 < rho < 1.05 and out["accepted"] == 1
+
+
 def test_chunked_forward_jacobian_matches_jacfwd():
     """The label rows' forward-mode Jacobians (SOLVAX's chunked map, :data:`JACFWD_CHUNK` directions a batch) are
     ``jax.jacfwd``'s, including a direction count that is not a multiple of the chunk."""

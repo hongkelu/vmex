@@ -640,7 +640,12 @@ def solve_multigrid(
 
 
 def _nestor_boundary(inp: VmecInput, **kwargs) -> VmecInput:
-    """``inp``'s NESTOR free boundary (and axis) as a fixed-boundary deck: a three-term fit's start."""
+    """``inp``'s NESTOR free boundary (and axis) as a fixed-boundary deck: a three-term fit's start.
+
+    Only the boundary and axis of ``inp`` change.  :meth:`VmecInput.from_wout` would instead rebuild the whole
+    deck from the WOUT (profiles inferred from the echoed arrays, resolution and controls from the WOUT) and
+    refuses a free-boundary WOUT without an MGRID_FILE, as with a coil field (``external_field``).
+    """
     from .wout import wout_from_state
 
     free = solve_free_boundary_multigrid(inp, raise_on_max_iterations=False, three_terms=False, **kwargs)

@@ -8,6 +8,13 @@ and its field is ESSOS' differentiable ``BiotSavart``.  :class:`CoilLimits`
 turns ESSOS' coil lengths, curvatures and distances into scaled inequality
 rows, and :func:`coil_constraint` makes the pure-coil rows a SciPy
 ``NonlinearConstraint`` that needs no equilibrium solve.
+
+:class:`~vmex.core.single_stage.CoilPenalty` scores the same kind of limits as
+weighted squared violations, one scalar cost each, for a penalized objective;
+:class:`CoilLimits` gives an SLSQP constraint one scaled row per coil (or per
+sample point), with margins inside the limits and the mean squared curvature,
+self-distance and speed rows a penalty does not have.  The two formulations
+differ, so neither is written in terms of the other.
 """
 
 from __future__ import annotations
@@ -224,7 +231,11 @@ class CoilDesign:
 
 
 def resampled(coils, points: int, *, symmetric: bool = True):
-    """ESSOS curves of ``coils`` on ``points`` quadrature points; only the base curves unless ``symmetric``."""
+    """ESSOS curves of ``coils`` on ``points`` quadrature points; only the base curves unless ``symmetric``.
+
+    Unlike ``vmex.core.single_stage._resample_coils`` (coils on at least their own number of points) the
+    count is exactly ``points``, fewer than the coils' own allowed, so :class:`CoilLimits` samples its rows on a
+    grid of its own."""
     curves = coils.curves.copy()
     curves.n_segments = points
     if not symmetric:

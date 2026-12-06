@@ -58,6 +58,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from .mgrid import MgridField
+
 try:  # optional dependency (uwplasma/virtual_casing_jax)
     from virtual_casing_jax import (
         ExteriorFieldConfig,
@@ -673,6 +675,7 @@ def plasma_field_on_boundary(
     quad_np: int | None = None,
     precision=None,
     virtual_casing_field=None,
+    one_pass: bool = False,
 ) -> jax.Array:
     """Plasma's own Cartesian field on its boundary via on-surface virtual casing.
 
@@ -685,6 +688,13 @@ def plasma_field_on_boundary(
     This is the ``internal`` virtual-casing branch (currents inside the LCFS =
     the plasma current), i.e. the SIMSOPT ``VirtualCasing.B_external_normal``
     convention: the coils must supply ``-B_plasma . n`` for ``B_out . n = 0``.
+
+    ``one_pass=True`` evaluates the same integral with its two single-layer
+    gradients in one singular evaluation (:func:`_internal_B_one_pass`: 25 %
+    less time, the same values to round-off), through virtual_casing_jax
+    internals; the three-term free boundary, which evaluates it for every
+    Jacobian column, sets it.  A package without those internals takes the
+    public routine.
     """
 
     _require_vcj()
@@ -710,7 +720,7 @@ def plasma_field_on_boundary(
         kwargs["quad_np"] = int(quad_np)
     if precision is not None:
         kwargs["precision"] = precision
-    if hasattr(field, "_vc") and hasattr(field._vc, "_b_setup"):
+    if one_pass and hasattr(field, "_vc") and hasattr(field._vc, "_b_setup"):
         return _internal_B_one_pass(field._vc, field.B_total, **kwargs)
     return field.B_plasma_on_surface(**kwargs)
 
@@ -721,7 +731,10 @@ def _internal_B_one_pass(vcj, B0, *, digits, chunk_size, target_chunk_size="auto
     The package evaluates the two single-layer gradients in two passes over the same source-target
     kernel; stacked as four densities of one ``laplace_fxd_u_eval_vec_singular`` call, the kernel and
     its singular patches are built once (25% less time, 32% less for a Jacobian; the same values to
-    round-off).  Otherwise the package's on-surface assembly, internal sign.
+    round-off).  Otherwise the package's on-surface assembly, internal sign.  It reads the package's
+    private setup (``_apply_precision``, ``_ensure_b_setup``, ``_b_setup``, ...; virtual_casing_jax 0.0.18),
+    so it is opt-in (:func:`plasma_field_on_boundary`'s ``one_pass``); it belongs in virtual_casing_jax's
+    ``compute_internal_B``.
     """
     import math
 
@@ -889,7 +902,7 @@ def external_B_cartesian(
 
     x, y, z = gamma[0], gamma[1], gamma[2]
 
-    if hasattr(external_field, "b_cyl"):
+    if isinstance(external_field, MgridField) or hasattr(external_field, "b_cyl"):
         r = jnp.sqrt(x * x + y * y)
         phi = jnp.arctan2(y, x) if phi_grid is None else phi_grid[:, None]
         Br, Bphi, Bz = external_field.b_cyl(r, phi, z)
@@ -966,6 +979,7 @@ class PlasmaVacuumInterface:
         quad_np: int | None = None,
         precision=None,
         virtual_casing_field=None,
+        one_pass: bool = False,
     ) -> "PlasmaVacuumInterface":
         """Precompute the constants (virtual-casing plasma field) from surface data.
 
@@ -973,6 +987,7 @@ class PlasmaVacuumInterface:
         concrete surface) when this runs inside a ``jax.grad`` over the boundary
         geometry, so the virtual-casing plasma field is differentiable in the
         surface rather than tripping the precision auto-selection's concretization.
+        ``one_pass`` as in :func:`plasma_field_on_boundary`.
         """
 
         _require_vcj()
@@ -986,7 +1001,7 @@ class PlasmaVacuumInterface:
             surface_data, digits=digits, chunk_size=chunk_size,
             target_chunk_size=target_chunk_size,
             quad_nt=quad_nt, quad_np=quad_np, precision=precision,
-            virtual_casing_field=virtual_casing_field,
+            virtual_casing_field=virtual_casing_field, one_pass=one_pass,
         )
         Bn_plasma = jnp.sum(B_plasma * normal, axis=0)
         Bin_mag2 = jnp.sum(jnp.asarray(surface_data.B_total) ** 2, axis=0)

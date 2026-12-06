@@ -319,6 +319,11 @@ def test_two_source_torus_exterior_interior_and_on_surface_identities():
     ring = _ring_field(np.asarray(surface.gamma).reshape(3, -1).T).T.reshape(on_surface.shape)
     error = np.linalg.norm(on_surface - ring, axis=0) / scale
     assert error.max() <= 10.0 ** -digits, error.max()
+    # one_pass: both single-layer gradients in one singular evaluation, the same integral to round-off
+    assert hasattr(field.plasma_field._vc, "_b_setup")  # the internals it needs: else it is the public routine
+    one_pass = np.asarray(VC.plasma_field_on_boundary(
+        surface, digits=digits, virtual_casing_field=field.plasma_field, one_pass=True))
+    np.testing.assert_allclose(one_pass, on_surface, rtol=0, atol=1e-11 * scale)
 
 
 def _native_helical_spectra(ns=11, nfp=2, major=1.0, minor=0.3, helical=0.05):

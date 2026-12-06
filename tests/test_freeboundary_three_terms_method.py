@@ -30,6 +30,7 @@ def test_method_defaults_and_validation():
     assert method.trust_region and method.trial_near_seed and (method.seed_gate, method.trial_gate) == (1e-3, 1e-2)
     assert method.shaping == (0.1, 3.0) and ThreeTermsMethod(shaping=None).shaping is None
     assert (method.trust_min, method.trust_max, method.refine_reuse, method.noise_from_fit) == (1e-2, 0.25, 1e-2, True)
+    assert method.reject_unconverged  # a trial is accepted when its fit converges
     gn = ThreeTermsMethod.gauss_newton()
     assert (gn.gradient, gn.polish, gn.cold_fit, gn.trust_region, gn.merit, gn.refine_reuse) == (
         "gauss_newton", "gauss_newton", "trust_region", False, 0.0, None)
@@ -263,6 +264,30 @@ def test_accepting_a_rejected_candidate_is_a_rejected_trial():
     assert problem._solve(x) is None
     with pytest.raises(TrialRejectedError, match="rejected candidate"):
         problem.accept_x(x)
+    problem.close()
+
+
+@needs_vc
+@pytest.mark.full
+def test_a_trial_whose_polish_does_not_converge_is_rejected(monkeypatch):
+    """A trial is accepted when its free boundary converges: a polish that ends without converging (its rounds ran
+    out while it still moved) rejects the trial, whatever its residuals, unless ``reject_unconverged`` is off."""
+    import vmex.core.freeboundary_three_terms_problem as three_terms_problem
+
+    problem = _problem()
+    real = three_terms_problem.hybrid_polish
+
+    def capped(problem_, x, sol):
+        J = real(problem_, x, sol)
+        sol["polish_end"] = "capped"
+        return J
+
+    monkeypatch.setattr(three_terms_problem, "hybrid_polish", capped)
+    x0 = problem.x0
+    assert problem._solve(x0 + 2e-3) is None
+    assert any("did not converge (polish: capped)" in reason for reason in problem.stats["rejection_reasons"])
+    problem.method = replace(problem.method, reject_unconverged=False)
+    assert problem._solve(x0 + 3e-3) is not None  # the same polish, accepted without the convergence test
     problem.close()
 
 

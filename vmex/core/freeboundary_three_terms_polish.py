@@ -292,6 +292,7 @@ def hybrid_polish(problem, x, sol):
         J = exact_jacobian(problem, x, sol)
         finished += 1
     problem._count("polish_finish_rounds", finished)
+    sol["polish_end"] = why  # "boundary error settled" / "no step" (converged), "capped" / "linear algebra failed"
     e1 = error(sol["aux"])
     problem._log(f"[polish] hybrid: {n} LSQR rounds ({why}, {krylov} Krylov iterations, {refreshes} preconditioner "
                  f"refreshes, {finished} finishing), {t1 - t0:.0f} s, exact Jacobians {time.time() - t1:.0f} s; "

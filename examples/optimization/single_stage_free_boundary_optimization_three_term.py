@@ -141,8 +141,11 @@ MAX_ITERATIONS = None              # VMEC iteration cap of every solve (None: th
 VC_GRID = int(os.environ.get("VC_GRID", 48))
 CHUNK = 4                          # Jacobian columns per batch (memory)
 BOUNDARY_FTOL = 1e-3               # relative cost change at which a trial's boundary steps stop
-BOUNDARY_MAX_RESIDUAL = 1e-3       # largest interface RMS (B.n, pressure balance or K, over |B|) of a solved trial:
-#                                    a trial above it is rejected (a 2.6-box shaping step was accepted at B.n 2.2e-2)
+# A trial is accepted when its free boundary converges (ThreeTermsMethod.reject_unconverged rejects a fit its polish
+# could not converge). BOUNDARY_MAX_RESIDUAL (environment, e.g. 1e-3) adds an optional cap on any interface RMS
+# (B.n, pressure balance or K, over |B|) of a trial's warm fit; off by default: at 6 x 6 modes a converged boundary
+# keeps K ~ 1e-3 from truncation, and a 1e-3 cap rejected most trials there (steps shrank to 1e-6 .. 1e-9).
+BOUNDARY_MAX_RESIDUAL = float(os.environ["BOUNDARY_MAX_RESIDUAL"]) if os.environ.get("BOUNDARY_MAX_RESIDUAL") else None
 START_MAX_RESIDUAL = 0.05          # the same for a restart's saved boundary, polished rather than re-fitted (on a finer
 #                                    grid it starts above the trials' cap; a 20 x 20 cold fit does not fit a 32 GB GPU)
 OPTIMIZER_FTOL = 1e-10

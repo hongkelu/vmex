@@ -359,6 +359,38 @@ def test_normal_subspace_relabel_keeps_the_curvature_and_gradient_matches():
     problem.close()
 
 
+@needs_vc
+@pytest.mark.full
+def test_a_restart_at_another_resolution_is_polished_and_relabelled():
+    """A restart takes a boundary saved at the model's own resolution as it is; one saved at another resolution (a
+    ladder's next rung) is no free boundary there, so it is polished and, under the normal-subspace gauge with
+    ``relabel_every``, re-labelled: the start is the gauge-free root of the new resolution, as an accepted point is."""
+    inp, field = _small_vacuum()
+    method = ThreeTermsMethod(trust_region=False, gauge_reset_residual=None, gauge_reset_label_ratio=None,
+                              relabel_every=1)
+
+    def build(deck, **fit):
+        return ThreeTermsFreeBoundaryProblem.from_loss(
+            deck, lambda state, runtime, x: opt.aspect_ratio(state, runtime), np.zeros(1),
+            field_from_parameters=lambda x: _scaled(field, 1 + 0.05 * x[0]), quantities=(opt.mean_iota,),
+            config=vj.ThreeTermsConfig(labelling="normal_subspace", **SMALL), method=method, boundary_ftol=1e-8,
+            **fit)
+
+    first = build(inp)
+    wout = first.equilibrium_from_x(first.x0).wout
+    same = build(inp, boundary_start=wout)
+    assert same.stats.get("fit_as_saved") == 1 and same.stats.get("fit_saved", 0) == 0
+    assert same.stats.get("relabels", 0) == 0
+    same.close()
+    finer = build(inp.change_resolution(mpol=3, ntor=3), boundary_start=wout)
+    assert finer.stats.get("fit_saved") == 1 and finer.stats.get("fit_as_saved", 0) == 0
+    assert finer.stats["relabels"] == 1
+    model, sol = finer.model, finer._cache[finer.x0.tobytes()]
+    np.testing.assert_allclose(sol["x"][:model.n_boundary], 0.0, atol=0.0)  # the reference is the re-labelled root
+    finer.close()
+    first.close()
+
+
 def test_config_replace_keeps_the_hold_settings():
     """``label_normal_share`` and ``label_weight`` survive ``replace`` and reach the model options."""
     config = replace(vj.ThreeTermsConfig(), label_weight=1e-2, label_normal_share=0.05)

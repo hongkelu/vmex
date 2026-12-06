@@ -538,7 +538,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             if evaluated is None:
                 why.append("the saved boundary has no certified equilibrium")
             else:
-                fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1)
+                fit = dict(x=self._start, rows=evaluated[0], aux=evaluated[1], nfev=1, _as_saved=True)
                 if not self._fits(fit, field, self.boundary_start_max_residual):
                     self.stats["boundary_evaluations"] += 1
                     fit = None
@@ -625,10 +625,12 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         state's."""
         if "J" in sol:
             return sol["J"]
-        if sol.get("_rebased", False) or not getattr(self.model, "has_rows", True):
+        if sol.get("_rebased", False) or sol.get("_as_saved", False) or not getattr(self.model, "has_rows", True):
             # After rebase/gauge_at_fit the boundary itself did not move; only the normal-subspace basis changed, so
             # refresh the exact Jacobian directly without running a redundant second polish.  The flag stays until
             # the linearization succeeded: a failed one must not leave the accepted fit to a polish that moves it.
+            # A restart's saved boundary is taken as it is (_as_saved): the run that saved it polished it, and a
+            # polish here slides it along the fit's flat directions (the restart test's values by 3e-4).
             # A model without rows (a fixed boundary, the current not solved in it) has no fit to polish either.
             xj = jnp.asarray(x)
             field = self.field(xj)
@@ -638,6 +640,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             except RuntimeError as error:
                 raise TrialRejected(str(error)) from error
             sol.pop("_rebased", None)
+            sol.pop("_as_saved", None)
             state, mask, params = aux
             sol.update(aux=aux, state=state, mask=mask, params=params,
                        rows=np.asarray(self.model._rows(state, params, field)),

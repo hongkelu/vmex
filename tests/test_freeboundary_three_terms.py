@@ -37,6 +37,12 @@ from vmex.core.freeboundary_three_terms_problem import ThreeTermsFreeBoundaryPro
 #: (:meth:`ThreeTermsMethod.gauss_newton`); the default method has tests of its own (test_freeboundary_three_terms_method).
 GN = ThreeTermsMethod.gauss_newton()
 _gn_problem = functools.partial(ThreeTermsFreeBoundaryProblem.from_loss, method=GN)
+#: The design-gradient checks against re-solved central differences use the default method's exact gradient, without
+#: step control so the trials at x +- h are taken: the Gauss-Newton gradient leaves out the labels' slide along the
+#: fit's flat directions, and at these tight fits (boundary_ftol 1e-10) it misses the converged trials' iota slope by
+#: 3-4 % (anchored, equal_arc and flat_arc alike), beyond the checks' 2 %.
+EXACT = ThreeTermsMethod(trust_region=False, merit=0.0)
+_exact_problem = functools.partial(ThreeTermsFreeBoundaryProblem.from_loss, method=EXACT)
 
 DATA = Path(__file__).resolve().parents[1] / "examples" / "data"
 needs_vc = pytest.mark.skipif(not vc._HAVE_VCJ, reason="requires virtual_casing_jax")
@@ -596,7 +602,7 @@ def test_three_term_problem_gradients_match_resolved_differences(labelling, labe
     distribution, its rows zero there)."""
     inp = replace(_deck("input.LandremanPaul2021_QA_lowres", 3, 13), phiedge=-0.025, curtor=0.0, am=np.zeros(21))
     coils = _coil_field("ESSOS_biot_savart_LandremanPaulQA.json")
-    problem = _gn_problem(
+    problem = _exact_problem(
         inp, lambda state, runtime, x: opt.aspect_ratio(state, runtime), np.zeros(2),
         field_from_parameters=lambda x: _scaled(coils, 1 + x[1]),
         plasma_from_parameters=lambda params, x: replace(params, phiedge=params.phiedge * (1 + x[0])),
@@ -636,7 +642,7 @@ def test_flat_arc_labels_refresh_keeps_the_accepted_point():
     left out), and the gradient after the refresh still matches re-solved central differences."""
     inp = replace(_deck("input.LandremanPaul2021_QA_lowres", 3, 13), phiedge=-0.025, curtor=0.0, am=np.zeros(21))
     coils = _coil_field("ESSOS_biot_savart_LandremanPaulQA.json")
-    problem = _gn_problem(
+    problem = _exact_problem(
         inp, lambda state, runtime, x: opt.aspect_ratio(state, runtime), np.zeros(2),
         field_from_parameters=lambda x: _scaled(coils, 1 + x[1]),
         plasma_from_parameters=lambda params, x: replace(params, phiedge=params.phiedge * (1 + x[0])),
@@ -711,7 +717,7 @@ def test_flat_arc_follow_over_accepted_steps():
     coils = _coil_field("ESSOS_biot_savart_LandremanPaulQA.json")
 
     def build(labelling, label_weight=None, deck=inp, x0=np.zeros(3), **options):
-        return _gn_problem(
+        return _exact_problem(
             deck, lambda state, runtime, x: opt.aspect_ratio(state, runtime), x0,
             field_from_parameters=lambda x: _shifted(_scaled(coils, 1 + x[1]), x[2]),
             plasma_from_parameters=lambda params, x: replace(params, phiedge=params.phiedge * (1 + x[0])),

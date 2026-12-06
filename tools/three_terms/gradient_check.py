@@ -1,4 +1,4 @@
-"""Gradient check of a three-term single stage at a production design.
+"""Gradient check of a three-term single stage at an optimized design.
 
 Runs a driver up to its optimizer call (``vmex.core.optimize.minimize``) and, instead of optimizing, compares the
 problem's design gradient with central differences of its trials along random design directions (unit max norm in the

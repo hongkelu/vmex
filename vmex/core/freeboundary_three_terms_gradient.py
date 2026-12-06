@@ -11,7 +11,7 @@ The Gauss-Newton gradient (the problem's ``gradient="gauss_newton"``) drops ``S`
 large-residual least squares (the full Hessian of its cost is 0.2-1.8 times ``J^T J`` along its eigenvectors), and
 along its weak, mostly tangential directions ``S`` and ``M_x`` are not small against ``J^T J``: the Gauss-Newton
 gradient missed gate-converged trials by 3.6 % (mpol 3) to 14.6 % (mpol 5) in the iota row of a small QA case, the
-gradient here by 0.03-0.2 %.  At production designs (8 x 8 modes, X-point, QA, QH) it agrees with central differences
+gradient here by 0.03-0.2 %.  At optimized designs (8 x 8 modes, X-point, QA, QH) it agrees with central differences
 of gate-converged trials to 1e-8 or better in the objective.
 
 Both terms are measured on the weak subspace ``W`` of the fit: the right singular vectors of the column-scaled

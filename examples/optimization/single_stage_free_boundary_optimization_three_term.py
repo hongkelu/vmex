@@ -1,6 +1,11 @@
 #!/usr/bin/env python
 r"""Free-boundary single-stage coil optimization on sheet-current-free equilibria: the campaign driver.
 
+This is the command-line driver of the full three-term single-stage cases (a case table, flags, restarts, saved
+steps and a run record), not one of the flat, tested examples: the example of the same problem is
+``single_stage_free_boundary_optimization_three_terms.py``, and ``tools/three_terms/`` holds the driver's analysis
+tools (they take ``DRIVER ARGS...``).
+
 Every trial is the free boundary that satisfies all three plasma-vacuum
 interface conditions (B.n = 0, pressure balance and no sheet current), not a
 VMEC + NESTOR solve, which balances only |B| and leaves the tangential field
@@ -18,8 +23,6 @@ The problem is :class:`vmex.ThreeTermsFreeBoundaryProblem`
 (``from_loss(..., config=vj.ThreeTermsConfig(...))``): warm-started trial
 boundaries and design gradients by the implicit function theorem of the
 boundary fit, without recompiling when the coils or plasma parameters change.
-``single_stage_free_boundary_optimization_three_terms.py`` is the short
-example of the same problem.
 
     COIL_CASE=qa4-beta-merc python single_stage_free_boundary_optimization_three_term.py --modes 8 8 --ns 51 \
         --output runs/three-term-qa4
@@ -112,7 +115,7 @@ GRID = (64, 64)                    # NTHETA, NZETA
 EQUILIBRIUM_FTOL = 1e-15
 # Force tolerance of every equilibrium of the optimization (the model's trials, the vacuum-iota rows): the Newton
 # certification of each solve sets its accuracy, so the forward iteration need not reach 1e-15; 1e-13 gave the same
-# results as 1e-10 in the coordinated runs.
+# results as 1e-10 in the tokamak-start runs.
 SOLVE_FTOL = 1e-10
 QA_SURFACES = tuple(i / 10 for i in range(1, 11))
 INPUT_FILE = DATA / "input.rotating_ellipse_nfp2"

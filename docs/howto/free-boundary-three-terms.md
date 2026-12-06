@@ -41,6 +41,18 @@ row (`examples/optimization/single_stage_free_boundary_optimization_three_terms.
 QA at 0.5% beta).
 `examples/free_boundary_three_terms.py` compares the labellings with NESTOR.
 
+A `ThreeTermsConfig` holds two kinds of settings: the model's (labelling,
+interface grid and quadrature, unknowns, bootstrap current;
+`config.model_options()`) and the standalone solve's (`start`, `ftol`,
+`jacobian_ftol`, `max_nfev`, `max_residual`; `config.solve_options()`). The
+single-stage problem reads only the model's: its trials' fits take
+`boundary_ftol`, `boundary_max_nfev` and `boundary_max_residual` (default no
+cap; `boundary_max_residual=config.max_residual` caps the trials as the
+standalone solve is). Progress lines go through `emit` as in the other
+solvers: `verbose=True` on `vj.solve_free_boundary_three_terms`, and
+`vj.ThreeTermsMethod(verbose=True)` (with `emit=` of `from_loss` or
+`from_coils`) on the single stage.
+
 ## The single stage in a few lines
 
 `ThreeTermsFreeBoundaryProblem.from_coils` builds the problem from a coil set and
@@ -80,6 +92,15 @@ its trials, and how far SLSQP may step. Its defaults are the validated method:
   `merit`; `shaping` widens the box while a start is far from feasibility).
 
 `vj.ThreeTermsMethod.gauss_newton()` is the earlier, simpler method.
+
+Two scripts run the single stage. The example
+`examples/optimization/single_stage_free_boundary_optimization_three_terms.py`
+is the short, tested problem (QA at 0.5% beta, a few SLSQP steps). The
+campaign driver
+`examples/optimization/single_stage_free_boundary_optimization_three_term.py`
+runs the full cases from the command line: a case table (`COIL_CASE`), flags
+for the method and the labelling, restarts on other grids, saved steps and a
+run record; {doc}`/project/three-term-method` lists the method's pieces.
 
 ## The tangential hold (`flat_arc` label rows)
 

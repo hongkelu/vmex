@@ -41,6 +41,24 @@ def test_method_defaults_and_validation():
             ThreeTermsMethod(**bad)
 
 
+def test_problem_progress_lines_go_through_emit():
+    """``ThreeTermsMethod(verbose=True)`` writes the problem's progress lines through its ``emit`` (``from_loss``'s,
+    ``emit_flushed`` by default), and a quiet method writes none."""
+    import inspect
+
+    from vmex.core.printing import emit_flushed
+
+    for build in (ThreeTermsFreeBoundaryProblem.from_loss, ThreeTermsFreeBoundaryProblem.__init__):
+        assert inspect.signature(build).parameters["emit"].default is emit_flushed
+    lines = []
+    problem = object.__new__(ThreeTermsFreeBoundaryProblem)
+    problem.method, problem.emit = ThreeTermsMethod(verbose=True), lines.append
+    problem._log("[trial] predicted boundary change 1.000e-03")
+    problem.method = ThreeTermsMethod()
+    problem._log("[trial] quiet")
+    assert lines == ["[trial] predicted boundary change 1.000e-03"]
+
+
 def _linear(values, gradients, noise=None, x=(0.0, 0.0)):
     return dict(x=np.asarray(x, dtype=float), values=np.asarray(values, dtype=float),
                 jacobian=np.asarray(gradients, dtype=float), noise=None if noise is None else np.asarray(noise))
@@ -127,16 +145,16 @@ def test_curvature_memo_rotates_converging_and_drops_while_shaping():
     assert _rotate_curvature_memo(p, Q_old, Q_new, values=shaping)
 
 
-def test_relabel_settle_change_and_cold_fit_settled_stop():
-    """The re-label's settle measure (the largest per-round relative change of any tracked quantity over the window)
-    and cold_fit_in_rounds' ``settled`` hook: a fit ends after the round the hook accepts (reason ``"settled"``, no
-    final Jacobian), short of the full fit's cost."""
-    from vmex.core.freeboundary_normal_subspace import _settle_change
+def test_relabel_values_change_and_cold_fit_values_converged_stop():
+    """The re-label's values measure (the largest per-round relative change of any tracked quantity over the window)
+    and cold_fit_in_rounds' ``values_converged`` hook: a fit ends after the round the hook accepts (reason
+    ``"values converged"``, no final Jacobian), short of the full fit's cost."""
+    from vmex.core.freeboundary_normal_subspace import _largest_round_change
     from vmex.core.freeboundary_three_terms_polish import cold_fit_in_rounds
 
     history = [[1.0, 2.0], [1.001, 2.0], [1.0015, 2.01], [1.0016, 2.01]]
-    assert _settle_change(history[:3], 3) == (np.inf, None)
-    change, j = _settle_change(history, 3)
+    assert _largest_round_change(history[:3], 3) == (np.inf, None)
+    change, j = _largest_round_change(history, 3)
     assert j == 1 and change == pytest.approx(0.01 / 2.01)
 
     class Rosenbrock:  # nonlinear rows: a fixed Jacobian stalls, so the fit takes several rounds
@@ -152,15 +170,18 @@ def test_relabel_settle_change_and_cold_fit_settled_stop():
 
     calls = []
 
-    def settled(x, rows, aux):
+    def values_converged(x, rows, aux):
         calls.append(np.array(x))
         return len(calls) >= 2
 
     kwargs = dict(ftol=1e-14, jacobian_ftol=1e-14, max_nfev=5, rounds=20)
-    fit = cold_fit_in_rounds(Rosenbrock(), None, None, settled=settled, **kwargs)
-    assert fit["reason"] == "settled" and not fit["converged"] and fit["njev"] == len(calls) == 2
+    fit = cold_fit_in_rounds(Rosenbrock(), None, None, values_converged=values_converged, **kwargs)
+    assert fit["reason"] == "values converged" and not fit["converged"] and fit["njev"] == len(calls) == 2
+    named = cold_fit_in_rounds(Rosenbrock(), None, None, values_converged=lambda *a: "values converged at 1e-03",
+                               **kwargs)
+    assert named["reason"] == "values converged at 1e-03"  # the re-label's hook names its tolerance
     full = cold_fit_in_rounds(Rosenbrock(), None, None, **kwargs)
-    assert full["reason"] != "settled" and full["njev"] > 2
+    assert not full["reason"].startswith("values converged") and full["njev"] > 2
     assert full["rows"] @ full["rows"] < fit["rows"] @ fit["rows"]
 
 

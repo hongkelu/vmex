@@ -62,8 +62,11 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from solvax import chunked_jacfwd
+
 from . import virtual_casing as vc
 from .input import VmecInput
+from .printing import emit_flushed
 
 
 @dataclass(frozen=True)
@@ -202,11 +205,14 @@ def _equal_arc_rows(gamma):
     return arc, jnp.imag(c1) / jnp.abs(c1)
 
 
-def _jacfwd(fun, x, batch=32):
-    """``jax.jacfwd(fun)(x)``, ``batch`` directions at a time: one batch of every direction of a function on the
-    boundary grid holds directions x grid x modes numbers (16 x 16 modes: 18.6 GiB)."""
-    columns = jax.lax.map(lambda e: jax.jvp(fun, (x,), (e,))[1], jnp.eye(x.size, dtype=x.dtype), batch_size=batch)
-    return jax.tree.map(lambda a: jnp.moveaxis(a, 0, -1), columns)
+#: Directions per batch of the forward-mode Jacobians of functions on the boundary grid (:func:`_jacfwd`): one batch of
+#: every direction holds directions x grid x modes numbers (16 x 16 modes: 18.6 GiB).
+JACFWD_CHUNK = 32
+
+
+def _jacfwd(fun):
+    """``jax.jacfwd(fun)``, :data:`JACFWD_CHUNK` directions at a time (SOLVAX's native chunked map)."""
+    return chunked_jacfwd(fun, chunk_size=JACFWD_CHUNK, backend="native")
 
 
 def _displacement_metrics(inp, xb, max_mode):
@@ -231,7 +237,7 @@ def _displacement_metrics(inp, xb, max_mode):
 
     xb = jnp.asarray(xb, dtype=float)
     R, Z, R_t, Z_t, R_p, Z_p = (np.asarray(a).ravel() for a in surface(xb))
-    D_R, D_Z = (np.asarray(a).reshape(-1, xb.size) for a in _jacfwd(lambda z: surface(z)[:2], xb))
+    D_R, D_Z = (np.asarray(_jacfwd(lambda z, i=i: surface(z)[i])(xb)).reshape(-1, xb.size) for i in (0, 1))
     # The normal e_theta x e_phi in (R, phi, Z): (-R Z_t, Z_t R_p - R_t Z_p, R R_t); dA ~ its length.
     area = np.sqrt((R * Z_t) ** 2 + (Z_t * R_p - R_t * Z_p) ** 2 + (R * R_t) ** 2)
     D_n = (-(R * Z_t)[:, None] * D_R + (R * R_t)[:, None] * D_Z) / area[:, None]
@@ -266,9 +272,9 @@ def _arc_label(inp):
 #: taken in column-scaled coordinates: those whose normal share is below the configuration's ``label_normal_share``
 #: (default this).  The normal share is the RMS normal displacement of the surface over its RMS displacement.  The
 #: label rows are soft and zero at the reference fit, so the interface rows still set any direction they determine.
-#: The cutoff 0.1 holds the relabellings alone: in the noise split of a tokamak-seed run's step 217 the Mercier rows'
-#: valley noise sat 97-98 % on directions of normal share 0.01-0.03, and a trial's drift along the surface at 0.02,
-#: while directions above 0.1 change the shape and must stay the interface rows' (0.2 held some of those as well).
+#: The cutoff 0.1 holds the relabellings alone: in a run from a tokamak seed, the Mercier rows' valley noise sat
+#: 97-98 % on directions of normal share 0.01-0.03, and a trial's drift along the surface at 0.02, while directions
+#: above 0.1 change the shape and must stay the interface rows' (0.2 held some of those as well).
 LABEL_NORMAL_SHARE = 0.1
 
 
@@ -313,9 +319,25 @@ def _external_field(field):
     return field.field if isinstance(field, _LabelledField) else field
 
 
+#: The fields of :class:`ThreeTermsConfig` that set the standalone solve rather than the model
+#: (:meth:`ThreeTermsConfig.solve_options`).
+SOLVE_FIELDS = ("start", "ftol", "jacobian_ftol", "max_nfev", "max_residual")
+
+
 @dataclass(frozen=True)
 class ThreeTermsConfig:
     """Settings of a three-term free-boundary solve (``three_terms=`` of the free-boundary solvers).
+
+    The fields are of two kinds.  The model's settings (:meth:`model_options`: the labelling, the interface grid,
+    weights and quadrature, the unknowns, the bootstrap current) define the rows of :class:`ThreeTermsModel`, and every
+    user of a configuration reads them.  The standalone solve's settings (:meth:`solve_options`: ``start``,
+    ``ftol``, ``jacobian_ftol``, ``max_nfev`` and ``max_residual``) belong to :func:`solve_free_boundary_three_terms`
+    and the free-boundary solvers' ``three_terms=``.  The single-stage problem
+    (:class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem`) does not read them: its
+    trials' fits take its own ``boundary_ftol``, ``boundary_max_nfev`` and ``boundary_max_residual`` (pass
+    ``boundary_max_residual=config.max_residual`` to cap them as the standalone solve is).
+
+    The model
 
     ``labelling``
         Fixes the boundary's poloidal labelling, which the interface conditions leave free.
@@ -344,9 +366,6 @@ class ThreeTermsConfig:
     ``label_normal_share``
         The flat-arc rows hold the directions whose surface displacement has a normal share below this (default
         :data:`LABEL_NORMAL_SHARE`, 0.1): relabellings, not shape changes.
-    ``start``
-        The initial boundary: ``"deck"``, ``"nestor"`` (this ladder's NESTOR free boundary) or ``"best"``.  ``"best"``
-        tries both and keeps the lower cost, because the interface least squares has several minima.
     ``weights``, ``nphi``, ``ntheta``
         The residual is ``sqrt(area weight)`` times ``weights = (normal, pressure, sheet current)`` times the rows of
         :func:`boundary_residual` on an ``nphi x ntheta`` grid over one field period.
@@ -357,14 +376,8 @@ class ThreeTermsConfig:
         Scales the net-poloidal-current row.
     ``max_mode``
         The unknowns are the boundary Fourier coefficients up to ``max_mode`` (default: all) and ``RBC(0,0)``.
-    ``jacobian_ftol``, ``ftol``, ``max_nfev``
-        The fresh-Jacobian fit, a trust region with exact implicit Jacobians, runs to a relative cost change of
-        ``jacobian_ftol``.  The reused-Jacobian steps, Levenberg-Marquardt steps with its last Jacobian, then go on
-        to ``ftol``, in ``max_nfev`` evaluations at most.
     ``chunk``
         Bounds the Jacobian columns per batch.
-    ``max_residual``
-        ``success`` also requires every RMS interface residual at or below it.
     ``bootstrap``, ``bootstrap_helicity``, ``bootstrap_weight``
         ``bootstrap``, a :class:`~vmex.core.bootstrap.KineticProfiles`, solves a Redl-self-consistent current profile
         together with the boundary.  It is opt-in.
@@ -378,9 +391,17 @@ class ThreeTermsConfig:
     the fit's cost and its stopping test, and the interface residuals end where the path leaves them (QA at
     2.5 % beta).
 
-    :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem` ignores ``ftol``,
-    ``jacobian_ftol``, ``max_nfev``, ``max_residual`` and ``start``.  It takes its own ``boundary_ftol``,
-    ``boundary_max_nfev`` and ``boundary_max_residual``.
+    The standalone solve
+
+    ``start``
+        The initial boundary: ``"deck"``, ``"nestor"`` (this ladder's NESTOR free boundary) or ``"best"``.  ``"best"``
+        tries both and keeps the lower cost, because the interface least squares has several minima.
+    ``jacobian_ftol``, ``ftol``, ``max_nfev``
+        The fresh-Jacobian fit, a trust region with exact implicit Jacobians, runs to a relative cost change of
+        ``jacobian_ftol``.  The reused-Jacobian steps, Levenberg-Marquardt steps with its last Jacobian, then go on
+        to ``ftol``, in ``max_nfev`` evaluations at most.
+    ``max_residual``
+        ``success`` also requires every RMS interface residual at or below it.
     """
 
     labelling: str = "flat_arc"
@@ -427,8 +448,13 @@ class ThreeTermsConfig:
         """The labelling-row weight in use."""
         return LABEL_WEIGHTS[self.labelling] if self.label_weight is None else float(self.label_weight)
 
+    def solve_options(self) -> dict:
+        """The standalone solve's settings (:data:`SOLVE_FIELDS`): those of :func:`solve_free_boundary_three_terms`
+        and of the free-boundary solvers' ``three_terms=``, which the single-stage problem does not read."""
+        return {name: getattr(self, name) for name in SOLVE_FIELDS}
+
     def model_options(self) -> dict:
-        """:class:`ThreeTermsModel` keywords of this configuration."""
+        """:class:`ThreeTermsModel` keywords of this configuration: every field but :data:`SOLVE_FIELDS`."""
         return dict(max_mode=self.max_mode, nphi=int(self.nphi), ntheta=int(self.ntheta), digits=self.digits,
                     weights=tuple(self.weights), net_current_weight=self.net_current_weight,
                     label_weight=self.resolved_label_weight, label_normal_share=float(self.label_normal_share),
@@ -490,7 +516,8 @@ def solve_free_boundary_three_terms(
     mgrid_path=None,
     initial_boundary: VmecInput | None = None,
     previous: ThreeTermsResult | None = None,
-    verbose: int = 0,
+    verbose: bool = False,
+    emit=emit_flushed,
 ) -> ThreeTermsResult:
     """Free-boundary equilibrium of ``inp`` from the three interface conditions, from one initial boundary.
 
@@ -508,6 +535,10 @@ def solve_free_boundary_three_terms(
     With the labelling ``"flat_arc"`` the boundary is first fitted without label rows.  The rows are then set at
     that fit (:meth:`ThreeTermsModel.set_label_rows`), where they vanish, and the fit goes on from there under
     them.  A ``previous`` result keeps its rows.
+
+    The fit's tolerances are the configuration's solve settings (:meth:`ThreeTermsConfig.solve_options`).
+    ``verbose`` reports every Levenberg-Marquardt step through ``emit`` (and SciPy's trust region prints its own
+    summary); the default keeps library calls silent.
     """
     from .._compat import require_x64
     from .freeboundary import _resolve_mgrid
@@ -535,7 +566,7 @@ def solve_free_boundary_three_terms(
     seed_state = model.seed[0] if previous is None else previous.aux[0]
     seed_params = model.params0 if previous is None else previous.aux[2]
     initial = model.boundary_residual(seed_state, seed_params, external_field)
-    fit = dict(ftol=config.ftol, max_nfev=config.max_nfev, verbose=verbose)
+    fit = dict(ftol=config.ftol, max_nfev=config.max_nfev, verbose=verbose, emit=emit)
     out = model.solve_boundary(model.params0, model.labelled(external_field), x0=x0, jacobian=jacobian,
                                jacobian_ftol=config.ftol if config.jacobian_ftol is None else config.jacobian_ftol,
                                refresh_on_stall=True, **fit)
@@ -889,11 +920,11 @@ class ThreeTermsModel:
     def exact_bands(self, params, state, mask):
         """The config's block factorization at ``state`` itself, for a solve that must be exact on it.
 
-        ``implicit._block_bands`` hands back the last factorization within ``_BANDS_REUSE_TOL`` of ``state`` (and
-        hlrun's REFINE_REUSE any nearby one): a preconditioner, which the tangent and adjoint solves must then iterate
-        to their certificate, NaN-poisoned where they miss it (the polish's "non-finite Jacobian product" at 8x8, the
-        12x12 pullback's adjoint residual 1e4 and NaN design gradient). Reused only when it was factored at this very
-        state of these parameters."""
+        ``implicit._block_bands`` hands back the last factorization within ``_BANDS_REUSE_TOL`` of ``state`` (and,
+        with :func:`~vmex.core.implicit.set_refinement_reuse` across boundaries, a nearby boundary's): a
+        preconditioner, which the tangent and adjoint solves must then iterate to their certificate, NaN-poisoned
+        where they miss it (the polish's "non-finite Jacobian product" at 8x8, the 12x12 pullback's adjoint residual
+        1e4 and NaN design gradient). Reused only when it was factored at this very state of these parameters."""
         im, cfg = self._im, self.cfg
         hit = im._LAST_BANDS.get(cfg)
         if hit is not None:
@@ -989,7 +1020,7 @@ class ThreeTermsModel:
             u for u in candidates if tangential(u / norms)]
         if self._label_programs is None:  # compiled once: the rows are set again at every polish round
             self._label_programs = (
-                jax.jit(lambda z: _jacfwd(self._boundary_arc, z)),
+                jax.jit(_jacfwd(self._boundary_arc)),
                 jax.jit(lambda params, batch, weights, reference: jax.lax.map(lambda t: jax.jvp(
                     lambda p: self._label_rows(p, weights, reference), (params,), (t,))[1], batch, batch_size=32)))
         arc_jacobian, label_columns = self._label_programs
@@ -1006,7 +1037,7 @@ class ThreeTermsModel:
             # depend on the boundary alone, so their columns are the new rows' derivatives along its tangents
             key, extra_key, (columns, dz, batch, aux), linearization = last
             new = (np.zeros((0, columns.shape[1])) if self._labels is None
-                   else np.asarray(label_columns(aux[2], batch, *self._labels)).T)  # in batches, as _jacfwd
+                   else np.asarray(label_columns(aux[2], batch, *self._labels)).T)  # in batches, as the arc Jacobian
             i = self._n_interface
             columns = np.vstack([columns[:i], new, columns[i + old:]])
             self._last_linearize = (key, extra_key, (columns, dz, batch, aux), linearization)
@@ -1031,7 +1062,7 @@ class ThreeTermsModel:
         xb = jnp.asarray(x, dtype=float)[:nb]
         g = M @ (self._arc_label(params.rbc, params.zbs) - reference)
         S = np.zeros((np.size(x), np.size(x)))
-        S[:nb, :nb] = np.asarray(_jacfwd(jax.grad(lambda z: g @ (M @ self._boundary_arc(z))), xb))
+        S[:nb, :nb] = np.asarray(_jacfwd(jax.grad(lambda z: g @ (M @ self._boundary_arc(z))))(xb))
         return S
 
     def linearize(self, x, aux, field, extra=None):
@@ -1137,7 +1168,7 @@ class ThreeTermsModel:
             return columns
 
     def solve_boundary(self, params, field, *, x0=None, jacobian=None, ftol=1e-4, jacobian_ftol=1e-2, max_nfev=60,
-                       target_cost=None, refresh_on_stall=False, slow_cost=None, verbose=0):
+                       target_cost=None, refresh_on_stall=False, slow_cost=None, verbose=False, emit=emit_flushed):
         """K = 0 boundary for ``params`` and ``field``.
 
         The solve has two phases.  The fresh-Jacobian fit is a trust region that takes a new Jacobian at every step
@@ -1152,7 +1183,7 @@ class ThreeTermsModel:
         Jacobian (see :func:`solve_free_boundary_three_terms`).  With ``refresh_on_stall``, reused-Jacobian steps that
         stalled on a stale Jacobian retry once on a fresh one there.  ``slow_cost`` is the reused-Jacobian steps'
         threshold (:func:`_levenberg_marquardt`, default ``LM_SLOW_COST``): a step is taken only if it leaves the cost
-        below this fraction.
+        below this fraction.  ``verbose`` reports every reused-Jacobian step through ``emit``.
 
         Returns a dict with ``x``, ``rows``, ``jacobian``, ``aux`` (state, mask, params), ``nfev``, ``njev``,
         ``accepted``, ``converged``, ``reason`` and ``radius`` (of the reused-Jacobian steps).
@@ -1173,7 +1204,7 @@ class ThreeTermsModel:
             if first is None:
                 raise RuntimeError("the warm-start boundary has no certified equilibrium")
             out = _levenberg_marquardt(lambda z: self.evaluate(z, params, field), x, *first, jacobian,
-                                       ftol=ftol, max_nfev=max_nfev, verbose=verbose, radius=self._radius,
+                                       ftol=ftol, max_nfev=max_nfev, verbose=verbose, emit=emit, radius=self._radius,
                                        slow_cost=slow_cost)
             self._radius = out["radius"]
             close = target_cost is None or 0.5 * out["rows"] @ out["rows"] <= target_cost
@@ -1182,7 +1213,7 @@ class ThreeTermsModel:
             # One fresh Jacobian where the steps stalled, and the same steps again, before a full trust region.
             J1, _, _, aux1 = self.linearize(out["x"], out["aux"], field)
             again = _levenberg_marquardt(lambda z: self.evaluate(z, params, field), out["x"], out["rows"], aux1, J1,
-                                         ftol=ftol, max_nfev=max_nfev, verbose=verbose, radius=self._radius,
+                                         ftol=ftol, max_nfev=max_nfev, verbose=verbose, emit=emit, radius=self._radius,
                                          fresh=True, slow_cost=slow_cost)
             self._radius = again["radius"]
             again["nfev"] += out["nfev"] - 1  # its first evaluation is the last of ``out``
@@ -1211,20 +1242,20 @@ class ThreeTermsModel:
             return memo["jacobian"]
 
         fit = scipy.optimize.least_squares(fun, x, jac=jac, x_scale=self.x_scale, ftol=max(ftol, jacobian_ftol),
-                                           xtol=1e-5, gtol=1e-10, max_nfev=max_nfev, verbose=verbose)
+                                           xtol=1e-5, gtol=1e-10, max_nfev=max_nfev, verbose=int(verbose))
         nfev += int(fit.nfev)
         if memo.get("key") != fit.x.tobytes():
             fun(fit.x)
             nfev += 1
         J = jac(fit.x) if memo.get("jacobian") is None or memo.get("jkey") != fit.x.tobytes() else memo["jacobian"]
         out = _levenberg_marquardt(lambda z: self.evaluate(z, params, field), fit.x, memo["rows"], memo["aux"], J,
-                                   ftol=ftol, max_nfev=max_nfev, verbose=verbose, radius=self._radius,
+                                   ftol=ftol, max_nfev=max_nfev, verbose=verbose, emit=emit, radius=self._radius,
                                    slow_cost=slow_cost)
         self._radius = out["radius"]
         if refresh_on_stall and not out["converged"]:  # stalled on a stale Jacobian: one fresh one there
             J, _, _, aux = self.linearize(out["x"], out["aux"], field)
             again = _levenberg_marquardt(lambda z: self.evaluate(z, params, field), out["x"], out["rows"], aux, J,
-                                         ftol=ftol, max_nfev=max_nfev, verbose=verbose, radius=self._radius,
+                                         ftol=ftol, max_nfev=max_nfev, verbose=verbose, emit=emit, radius=self._radius,
                                          fresh=True, slow_cost=slow_cost)
             self._radius, njev = again["radius"], njev + 1
             # still stalled on a fresh Jacobian: the steps gain nothing the rows can resolve, the point is
@@ -1248,13 +1279,14 @@ LM_SLOW_STEPS = 3        # this many slow steps in a row stop the fit as stalled
 LM_BISECTIONS = 60       # bisections of log(damping) for the step of the radius' length: 2^-60 of the bracket
 
 
-def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, radius=None, fresh=False,
-                         slow_cost=LM_SLOW_COST, refresh_gain=None, carry="last", geodesic=None):
+def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose=False, emit=emit_flushed, radius=None,
+                         fresh=False, slow_cost=LM_SLOW_COST, refresh_gain=None, carry="last", geodesic=None):
     """Reused-Jacobian steps: trust-region Gauss-Newton steps on one fixed Jacobian ``J`` from ``x``.
 
     ``evaluate(x)`` returns ``(r, aux)``, or ``None`` where the solve fails.  Each step costs one evaluation.  These
     steps follow the fresh-Jacobian fit of :meth:`ThreeTermsModel.solve_boundary`, or replace it when a nearby
-    Jacobian is given.  The ``LM_*`` constants hold the numbers below.
+    Jacobian is given.  The ``LM_*`` constants hold the numbers below.  ``verbose`` reports every step through
+    ``emit``.
 
     The step.  In Marquardt-scaled coordinates it is the Levenberg-Marquardt step whose length is the trust radius,
     or the Gauss-Newton step if that is shorter.  Both come from one SVD of ``J``.
@@ -1359,9 +1391,8 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose, rad
             cost_new = np.inf
         rho = (cost - cost_new) / predicted if predicted > 0 and not failed else -np.inf
         if verbose:
-            print(f"Levenberg-Marquardt step {nfev - 1}: |step| {length:.2e} (radius {radius:.2e}), cost "
-                  f"{cost:.6e} -> {cost_new:.6e}, gain ratio {rho:.2f} ({time.perf_counter() - started:.1f} s)",
-                  flush=True)
+            emit(f"Levenberg-Marquardt step {nfev - 1}: |step| {length:.2e} (radius {radius:.2e}), cost "
+                 f"{cost:.6e} -> {cost_new:.6e}, gain ratio {rho:.2f} ({time.perf_counter() - started:.1f} s)")
         radius_before = radius
         if rho < LM_POOR_GAIN:
             radius = LM_SHRINK * length

@@ -10,7 +10,7 @@ The box
     A trial farther than the box from the accepted point is rejected unsolved: SLSQP's line search shortens the
     step and keeps its Hessian.  The box doubles after an accepted step whose objective decrease was within 25 % of
     the linear prediction, halves after one outside a factor 2 (from the larger of the box and that step), never
-    falls below ``trust_min`` (1e-2) and never exceeds ``trust_max`` (0.25, the coordinated runs' cap; 0.04 held
+    falls below ``trust_min`` (1e-2) and never exceeds ``trust_max`` (0.25, the tokamak-start runs' cap; 0.04 held
     a tokamak start's shaping back).  (QH from its seed reached 0.09 in 173 min against
     241 min with a fixed box.)
 

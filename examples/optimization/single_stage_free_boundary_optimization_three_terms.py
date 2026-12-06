@@ -141,7 +141,7 @@ NITER = 4000
 # arc, 1e-3 for equal arc and 1e-2 for anchored), the interface grid over one field
 # period, and its fixed singular quadrature (4 nfp N, 2 N).  This small example runs the
 # Gauss-Newton method (vj.ThreeTermsMethod.gauss_newton()), for which its targets were set;
-# the default vj.ThreeTermsMethod() is the method of the production runs.
+# the default vj.ThreeTermsMethod() is the validated method of the full-resolution runs.
 LABELLING = "equal_arc"
 LABEL_WEIGHT = None
 N_INTERFACE = 24
@@ -153,6 +153,9 @@ COIL_FIT_MAXITER = 200            # coil-only pre-fit, no equilibrium solves
 
 # Surface grid the coil terms use:
 NPHI, NTHETA = 37, 32
+
+# Prefix of the files this writes (WOUT, coils and a JSON summary):
+OUTPUT_NAME = "single_stage_free_boundary_three_terms"
 
 ci_smoke = os.environ.get("VMEX_EXAMPLES_CI") == "1"
 if ci_smoke:
@@ -430,7 +433,7 @@ final_values = plasma_values(final.state, final_context)
 final_residual = final.three_terms.boundary_residual
 wout = vj.wout_from_result(final_input, final)
 surface_final = SurfaceRZFourier.from_wout_file(
-    vj.write_wout("wout_single_stage_free_boundary_three_terms.nc", wout), nphi=61, ntheta=64)
+    vj.write_wout(f"wout_{OUTPUT_NAME}.nc", wout), nphi=61, ntheta=64)
 gamma = np.asarray(coils_final.gamma)
 points = np.asarray(surface_final.gamma).reshape(-1, 3)
 coil_surface_distance = min(float(np.linalg.norm(c[:, None] - points[None], axis=2).min()) for c in gamma)
@@ -498,8 +501,8 @@ summary = {
               "coil-coil distance": coil_distance, "maximum curvature": maximum_curvature},
     "unmet": unmet, "met": not unmet,
 }
-Path("single_stage_free_boundary_three_terms_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-coils_final.to_json("coils_single_stage_free_boundary_three_terms.json")
-print("Wrote wout_single_stage_free_boundary_three_terms.nc and coils_single_stage_free_boundary_three_terms.json")
+Path(f"{OUTPUT_NAME}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+coils_final.to_json(f"coils_{OUTPUT_NAME}.json")
+print(f"Wrote wout_{OUTPUT_NAME}.nc and coils_{OUTPUT_NAME}.json")
 if unmet and not ci_smoke:
     raise SystemExit(1)

@@ -29,8 +29,8 @@ One optimization step:
    model (:mod:`vmex.core.freeboundary_three_terms_steps`).
 2. Gradient (``_linearize``).  Differentiate every row at the polished fit by the implicit function theorem
    (``gradient``) and make the point the anchor.
-3. Accept (``accept_x``).  Update the trust region, set the label rows again at the accepted fit (or move the hard
-   labelling's reference there), and clear the anchor.  No value of the point changes.
+3. Accept (``accept_x``).  Update the trust region, set the label rows again at the accepted fit (or move the
+   normal-subspace gauge's reference there), and clear the anchor.  No value of the point changes.
 
 Without an anchor a fit starts from ``boundary_start``, or from the deck's boundary.
 """
@@ -52,6 +52,7 @@ from .freeboundary_three_terms import BoundaryResidual, ThreeTermsConfig, ThreeT
 from .freeboundary_three_terms_gradient import exact_linearize
 from .freeboundary_three_terms_polish import cold_fit_in_rounds, hybrid_polish
 from .freeboundary_three_terms_steps import TrustRegion
+from .printing import emit_flushed
 from .problem import FunctionProblem
 
 #: The Gauss-Newton polish (``polish="gauss_newton"``): rounds of a fresh Jacobian at the fit and the fit continued
@@ -72,8 +73,8 @@ UNCONVERGED_POLISH = ("capped", "linear algebra failed")
 class ThreeTermsMethod:
     """How :class:`ThreeTermsFreeBoundaryProblem` fits, polishes and differentiates its trials, and steps.
 
-    The defaults are the validated method (the coordinated 8 x 8 runs from a tokamak start; QA, QH, QI-W7X, X-point
-    and pwO at 8 x 8 and 12 x 12 modes).  :meth:`gauss_newton` is the earlier, simpler method: a Gauss-Newton polish
+    The defaults are the validated method (runs from a tokamak start at 8 x 8 modes; QA, QH, QI-W7X, X-point and pwO
+    at 8 x 8 and 12 x 12 modes).  :meth:`gauss_newton` is the earlier, simpler method: a Gauss-Newton polish
     and gradient and no step control.
 
     Gradient and starts
@@ -107,8 +108,9 @@ class ThreeTermsMethod:
         for the model's config; ``None`` refactors every step).
         ``refine_reuse_across``: that reuse extends to a nearby boundary's factorization (on by default): a fit's
         evaluations then refine on the last factorization by Krylov steps (12 x 12 ns51: 0.3-0.4 s against 1.75 s),
-        and the fit's Jacobians still factor at their own state.  A full 81-Jacobian fit of opt1 took 2.0 h against
-        2.9 h, to the same point (objective 1.0556e-4 against 1.0557e-4, B.n 2.37e-5 against 2.41e-5).
+        and the fit's Jacobians still factor at their own state.  A full 81-Jacobian fit of a 12 x 12 design took
+        2.0 h against 2.9 h, to the same point (objective 1.0556e-4 against 1.0557e-4, B.n 2.37e-5 against
+        2.41e-5).
         ``trial_cost_limit``: a trial's fit on the anchor's Jacobian that ends above this multiple of the anchor's
         cost is not near the anchor and continues on a fresh Jacobian.  ``trial_near_seed``: a trial's equilibria
         are seeded from the anchor's certified state; the model's own seed is its latest linearization's and the
@@ -135,18 +137,21 @@ class ThreeTermsMethod:
         ``relabel_restart``: a re-label that changes any value by more than this (relative) restarts SLSQP from the
         point, whose line search would otherwise compare its trials with the values before the re-label.  The
         re-label runs to the converged checks' standard (80 rounds of 40 evaluations at most, ``relabel_ftol``): its
-        values keep moving as long as its cost falls (12 x 12 ns51, opt1: the objective rose 3.7 % in the last
-        2.5 h of a 3 h fit; a cc run's four re-labels moved it 56 %), so every accepted point is a converged one.
-        ``relabel_settle``, ``relabel_settle_rounds``: the re-label also ends, as almost converged, once B.n, p, K,
-        the objective and every constraint value have each changed by at most ``relabel_settle`` (relative) per round
-        over the last ``relabel_settle_rounds`` rounds (None: off).  A warm 12 x 12 re-label otherwise ran 35 more
-        rounds (75 min) in the labelling valley's tail for B.n unchanged to four digits, values within 7.7e-6 and the
-        objective -0.8 %; on the logs of the night's full gauge-free fits (12 x 12 to 20 x 20, cold and warm) the
-        rule at 1e-3 over 3 rounds never stopped a fit still converging (B.n or the objective moving 0.1-2 % a
+        values keep moving as long as its cost falls (a 12 x 12 ns51 design: the objective rose 3.7 % in the last
+        2.5 h of a 3 h fit; in another run four re-labels moved it 56 %), so every accepted point is a converged
+        one.
+        ``relabel_values_rtol``, ``relabel_values_rounds``: the re-label also ends once its values have converged: B.n,
+        p, K, the objective and every constraint value have each changed by at most ``relabel_values_rtol`` (relative)
+        per round over the last ``relabel_values_rounds`` rounds (None: off; the stop reason reads ``"values converged
+        at 1e-03"``). The boundary error then matches a fully converged re-label to 0.2 % (12 x 12 A/B). A warm 12 x 12
+        re-label otherwise ran 35 more rounds (75 min) in the labelling valley's tail for B.n unchanged to four digits,
+        values within 7.7e-6 and the objective -0.8 %; on the logs of full gauge-free fits (12 x 12 to 20 x 20, cold and
+        warm) the rule at 1e-3 over 3 rounds never stopped a fit still converging (B.n or the objective moving 0.1-2 % a
         round), and where it stopped, B.n moved at most 0.3 % and the objective 0.6 % in the rounds it saved.
         ``gauge_reset_*``: the earlier threshold-triggered full-mode refit (off by default).
     ``verbose``
-        Log each trial's polish, gradient and step control (``print``).
+        Report each trial's polish, gradient and step control through the problem's ``emit``
+        (:meth:`ThreeTermsFreeBoundaryProblem.from_loss`; default :func:`~vmex.core.printing.emit_flushed`).
     """
 
     gradient: str = "exact"
@@ -192,8 +197,8 @@ class ThreeTermsMethod:
     relabel_rounds: int = 80
     relabel_boundary_only: bool = True
     relabel_restart: float = 1e-5
-    relabel_settle: float | None = 1e-3
-    relabel_settle_rounds: int = 3
+    relabel_values_rtol: float | None = 1e-3
+    relabel_values_rounds: int = 3
     box_bounds: str | None = None
     verbose: bool = False
 
@@ -210,8 +215,9 @@ class ThreeTermsMethod:
             raise ValueError("shaping must be None or (violation, box), both positive")
         if self.box_bounds not in (None, "shaping", "always"):
             raise ValueError(f"box_bounds must be None, 'shaping' or 'always', got {self.box_bounds!r}")
-        if self.relabel_settle is not None and not (self.relabel_settle > 0.0 and self.relabel_settle_rounds >= 1):
-            raise ValueError("relabel_settle must be None or positive, with relabel_settle_rounds >= 1")
+        if self.relabel_values_rtol is not None and not (self.relabel_values_rtol > 0.0
+                                                          and self.relabel_values_rounds >= 1):
+            raise ValueError("relabel_values_rtol must be None or positive, with relabel_values_rounds >= 1")
 
     @classmethod
     def gauss_newton(cls, **changes) -> "ThreeTermsMethod":
@@ -292,13 +298,14 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
     def from_loss(cls, inp, loss, x0, *, field_from_parameters, plasma_from_parameters=None, scales=None, names=None,
                   quantities=(), parameter_quantities=(), boundary_quantities=(), config=None, method=None,
                   boundary_ftol=1e-3, boundary_max_nfev=40, boundary_max_residual=None, boundary_start=None,
-                  boundary_start_max_residual=None):
+                  boundary_start_max_residual=None, emit=emit_flushed):
         """Solve the seed design's free boundary (that of ``x0`` on the deck ``inp``).
 
         ``config``
-            A :class:`~vmex.core.freeboundary_three_terms.ThreeTermsConfig`.  It sets the labelling, grid, quadrature
-            and bootstrap current of the model.  The problem ignores the config's ``ftol``, ``jacobian_ftol``,
-            ``max_nfev``, ``max_residual`` and ``start``.  Those are the solver's.
+            A :class:`~vmex.core.freeboundary_three_terms.ThreeTermsConfig`.  The problem reads its model settings
+            (:meth:`~vmex.core.freeboundary_three_terms.ThreeTermsConfig.model_options`: labelling, grid, quadrature,
+            bootstrap current), not its standalone solve's (``start``, ``ftol``, ``jacobian_ftol``, ``max_nfev``,
+            ``max_residual``): a trial's fit takes the ``boundary_*`` arguments below.
         ``method``
             A :class:`ThreeTermsMethod` (default: its defaults, the validated method).
         ``boundary_ftol``, ``boundary_max_nfev``
@@ -308,6 +315,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             An optional cap on the trials (``None``, no cap, is the usual choice: a trial is accepted when its fit
             converges, ``ThreeTermsMethod.reject_unconverged``).  When set, a warm fit that ends with any
             :class:`BoundaryResidual` term above it is no solution: the trial tries its next start, or is rejected.
+            ``config.max_residual`` caps the trials as the standalone solve's ``success`` is.
         ``boundary_start``
             A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  This is
             the seed design's boundary as it is, re-fitted only if it misses ``boundary_start_max_residual`` (default
@@ -315,6 +323,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             cold fit, brings it down: a 20 x 20 cold fit does not fit a 32 GB GPU).  It is also
             the start of the fits before the first gradient.  A WOUT's equilibrium also seeds the seed design's solve,
             because the interior state is not unique to the force tolerance.
+        ``emit``
+            Where the progress lines of a ``method`` with ``verbose`` go (``print`` that flushes, by default).
 
         A restart keeps its first run's deck ``inp`` and resumes at its final WOUT.  The deck holds the anchored
         labelling's reference and the quadrature plan's boundary.
@@ -322,7 +332,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         With the labelling ``"flat_arc"`` the label rows are set at the seed's fit and the fit follows the design.
         The label rows are set again at every accepted fit (:meth:`accept_x`), where they vanish, so the labelling
         does not accumulate and accepting a trial changes none of its values.  A trial is its fit under the label
-        rows.  With ``"hard"`` the unknowns are normal displacements of the seed's own fit (or of
+        rows.  With ``"normal_subspace"`` the unknowns are normal displacements of the seed's own fit (or of
         ``boundary_start``'s boundary), the reference moved to the fit at every accepted point.
         """
         functions = (loss, field_from_parameters, *quantities, *parameter_quantities, *boundary_quantities)
@@ -338,7 +348,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                    boundary_quantities=tuple(boundary_quantities), method=method, boundary_ftol=boundary_ftol,
                    boundary_max_nfev=boundary_max_nfev, boundary_max_residual=boundary_max_residual,
                    boundary_start_max_residual=boundary_start_max_residual,
-                   boundary_start=boundary_start)
+                   boundary_start=boundary_start, emit=emit)
 
     @classmethod
     def from_coils(cls, inp, coils, loss, *, constraints=(), coil_limits=None, current_dofs=(), vary_phiedge=False,
@@ -362,7 +372,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         (:meth:`default_constraints`).
 
         ``config``, ``method`` and ``solver_options`` (``boundary_ftol``, ``boundary_max_nfev``,
-        ``boundary_max_residual``, ``boundary_start``, ``boundary_start_max_residual``) are those of
+        ``boundary_max_residual``, ``boundary_start``, ``boundary_start_max_residual``, ``emit``) are those of
         :meth:`from_loss`.
         """
         import inspect
@@ -410,9 +420,11 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
 
     def __init__(self, model, loss, x0, *, field_from_parameters, plasma_from_parameters, scales, names, quantities,
                  parameter_quantities, boundary_quantities=(), method=None, boundary_ftol, boundary_max_nfev,
-                 boundary_max_residual=None, boundary_start=None, boundary_start_max_residual=None):
+                 boundary_max_residual=None, boundary_start=None, boundary_start_max_residual=None,
+                 emit=emit_flushed):
         im = model._im
         self.model = model
+        self.emit = emit
         self.method = ThreeTermsMethod() if method is None else method
         im.set_refinement_reuse(model.cfg, self.method.refine_reuse,
                                 across_boundaries=bool(self.method.refine_reuse_across))
@@ -522,7 +534,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
 
     def _log(self, message):
         if self.method.verbose:
-            print(message, flush=True)
+            self.emit(message)
 
     def _build_coordinates(self):
         """Compile the map of ``ImplicitParams`` cotangents onto the model coordinates and the design.

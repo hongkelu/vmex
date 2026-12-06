@@ -1329,7 +1329,10 @@ def _levenberg_marquardt(evaluate, x, r, aux, J, *, ftol, max_nfev, verbose=Fals
     ``v``.  (Its linear model alone shrank the radius after every step and ended rounds with a false ``"ftol"``,
     desc-speedups-verdict.md.)  The formula above needs ``J`` at ``x``, which holds only until the first accepted
     step of a ``fresh`` fit; on a reused ``J`` the second derivative is the central difference
-    ``(r(x + h v) - 2 r + r(x - h v)) / h**2`` (two evaluations).
+    ``(r(x + h v) - 2 r + r(x - h v)) / h**2`` (two evaluations).  Measured on the 12 x 12 re-label (Dec 6, m12G2):
+    the first accelerated step lands near the minimum of the round's own Jacobian model, the next steps are tiny and
+    the round ends converged on that Jacobian, stale after the long step, so the fit stops unconverged (2 Jacobians,
+    cost +1.6 %, objective -5.9 % off the converged fit's); it stays off.
     """
     J = np.asarray(J)
     if not np.all(np.isfinite(J)):

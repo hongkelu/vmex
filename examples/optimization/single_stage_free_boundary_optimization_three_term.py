@@ -276,9 +276,9 @@ elif CASE.removesuffix("-tok") in ("qa4-beta", "qi6-beta", "qh4-beta"):
 elif CASE == "qiw7x-beta":
     # QI from W7-X: the standard configuration's boundary scaled to R0 = 1 m (examples/data/input.qiw7x_beta2p5, the
     # pressure shape of simsopt's finite-beta W7-X deck, zero net current), and our own stage-two coils for it at
-    # 2.5 % beta: 5 per half period, order 12, fitted (cases/qa-pwo-lhk8-13/modular_coils_alm.py) under Gil et al.
-    # (2026) Stellaris No.1 limits scaled with the minor radius, length and curvature 1.5x, mean squared curvature
-    # 2x, no force limit (B.n/|B| 0.28 % mean on the seed).
+    # 2.5 % beta: 5 per half period, order 12, fitted by a stage-two coil optimization (not in this repository)
+    # under Gil et al. (2026) Stellaris No.1 limits scaled with the minor radius, length and curvature 1.5x, mean
+    # squared curvature 2x, no force limit (B.n/|B| 0.28 % mean on the seed).
     INPUT_FILE, COILS_FILE, PRESSURE_SHAPE = DATA / "input.qiw7x_beta2p5", DATA / "ESSOS_coils_qiw7x_beta.json", (
         1.0, -79317.3617 / 50000, 29317.3617 / 50000)
     COIL_ORDER, HELICITY, TARGET_NAME, ASPECT_RANGE = 12, None, "QI", (10.65, 10.85)
@@ -425,7 +425,7 @@ def finite_beta_input(inp, beta, device, am=(1.0, -1.0)):
             inp = replace(inp, phiedge=float(inp.phiedge) * flux,
                           pres_scale=inp.pres_scale * flux**2 * (beta / measured if beta > 0 else 1.0))
         fixed = opt.solve_equilibrium(inp, initial_state=None if fixed is None else fixed.state, device=device,
-                                      raise_on_max_iterations=True, polish_force_balance=False)
+                                      raise_on_max_iterations=True, polish_force_balance=False, hot_restart_m0="shift")
     w = fixed.wout
     print(f"PRES_SCALE = {inp.pres_scale:.6e} Pa, PHIEDGE = {float(inp.phiedge):.6f} Wb: betaxis = "
           f"{float(w.betaxis):.4%}, <beta> = {float(w.betatotal):.4%}, axis |B| = "
@@ -531,7 +531,7 @@ def bootstrap_input(inp, beta, device):
     else:
         inp = opt.resample_current_profile(inp, CURRENT_KNOTS)
     fixed = opt.solve_equilibrium(inp, initial_state=picard.equilibrium.state, device=device,
-                                  raise_on_max_iterations=True, polish_force_balance=False)
+                                  raise_on_max_iterations=True, polish_force_balance=False, hot_restart_m0="shift")
     w = fixed.wout
     print(f"Redl seed: n0 = {n0:.4e} 1/m^3, T0 = {t0:.1f} eV, Picard {picard.iterations} iterations "
           f"(converged {picard.converged}), CURTOR = {float(inp.curtor):.1f} A, mismatch = "
@@ -682,7 +682,7 @@ def dkx_current(inp, fixed, device):
         inp = replace(inp, pcurr_type="line_segment_ip", ac_aux_s=knots, ac_aux_f=values,
                       curtor=float(current("line_segment_ip", inp.ac, knots, values, 1.0)))
         fixed = opt.solve_equilibrium(inp, initial_state=fixed.state, device=device, raise_on_max_iterations=True,
-                                      polish_force_balance=False)
+                                      polish_force_balance=False, hot_restart_m0="shift")
         jk = np.interp(s, rows, np.asarray(kinetic_j(fixed.state, fixed.runtime)))
         target = np.asarray(derivative(jnp.asarray(jk), fixed.state, fixed.runtime)[1])
         delta = float(np.max(np.abs(target - v)) / np.max(np.abs(target)))

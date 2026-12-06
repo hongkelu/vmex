@@ -316,10 +316,13 @@ def solve_multigrid(
     polish_config: Any = None,
     lambda_m0_floor: float | None = None,
     hold_m1: bool | None = None,
+    hot_restart_m0: str = "linear",
 ) -> SolveResult:
     """Fixed-boundary multigrid solve over the ``NS_ARRAY`` ladder.
 
     ``hold_m1`` as in :func:`vmex.core.solver.solve`, for every stage.
+    ``hot_restart_m0`` as in :func:`vmex.core.solver.solve`: how an
+    ``initial_state`` is moved onto this input's boundary.
 
     VMEC2000 ``Sources/TimeStep/runvmec.f``: for each grid ``igrid`` the
     radial resolution ``nsval = ns_array(igrid)`` is solved with tolerance
@@ -471,7 +474,7 @@ def solve_multigrid(
             if state is not None:
                 if first_executed:
                     # user-provided hot-restart seed: adapt to this input's boundary
-                    state = hot_restart_state(rt, state)
+                    state = hot_restart_state(rt, state, hot_restart_m0)
                 # funct3d.f: rcon0/zcon0 are set from the state at iter2 == iter1,
                 # i.e. from THIS stage's starting state, not the interior guess.
                 rt = runtime_with_baselines(rt, state, use_fft=stage_use_fft)
@@ -674,7 +677,7 @@ def _solve_three_terms(inp: VmecInput, config, *, ns_array, ftol_array, niter_ar
     result = solve_multigrid(
         fit.input, ns_array=[ns_final], ftol_array=[float(np.atleast_1d(fit.input.ftol_array)[-1])],
         niter_array=[int(np.atleast_1d(fit.input.niter_array)[-1])],
-        initial_state=fit.equilibrium.solution, verbose=verbose, emit=emit, device=device)
+        initial_state=fit.equilibrium.solution, verbose=verbose, emit=emit, device=device, hot_restart_m0="shift")
     # Converged only if the interface conditions hold too: the ladder converges on any boundary.
     return replace(result, converged=bool(result.converged) and bool(fit.success), three_terms=fit)
 

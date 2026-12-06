@@ -133,10 +133,15 @@ links to the module that documents it.
   :class:`~vmex.core.freeboundary_three_terms.ThreeTermsResult` /
   :func:`~vmex.core.freeboundary_three_terms.solve_free_boundary_three_terms` —
   opt-in free boundary from the three plasma-vacuum interface conditions
-  (``three_terms=`` of :func:`~vmex.core.multigrid.solve_free_boundary_multigrid`);
+  (``three_terms=`` of :func:`~vmex.core.freeboundary.solve_free_boundary` and
+  :func:`~vmex.core.multigrid.solve_free_boundary_multigrid`, or the deck's
+  ``LTHREE_TERMS``);
   :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem`
   — single-stage optimization at that free boundary, with its settings
-  :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsMethod`
+  :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsMethod`, and its
+  coil design variables :class:`~vmex.core.coil_design.CoilDesign`,
+  :class:`~vmex.core.coil_design.CoilLimits` and
+  :func:`~vmex.core.coil_design.coil_constraint`
 - :class:`~vmex.core.extender.MagneticField` — base JAX field with explicit
   and stored-point evaluation;
   :class:`~vmex.core.extender.VmecInteriorField` — field inside the plasma;

@@ -348,14 +348,16 @@ Multigrid ladder and stepping
        plasma-vacuum interface conditions hold (``B . n = 0``, pressure balance
        and no sheet current; virtual casing) instead of NESTOR, and reports the
        interface residuals in the run log and ``result.three_terms``.  An
-       explicit ``three_terms=`` argument overrides it.  See
-       :doc:`/howto/free-boundary`.
+       explicit ``three_terms=`` argument of the free-boundary solvers overrides
+       it.  See :doc:`/howto/free-boundary-three-terms`.
    * - ``THREE_TERMS_LABELLING``
      - ``'flat_arc'``
      - VMEX extension
      - The boundary's poloidal labelling: ``'flat_arc'`` (the arc-length
-       distribution of the fit, held along its flat directions), ``'equal_arc'``
-       or ``'anchored'`` (offset from the initial boundary).
+       distribution of the fit, held along its flat directions),
+       ``'normal_subspace'`` (no labelling rows: the interface conditions' own
+       least squares), ``'equal_arc'``, ``'equal_arc_follow'`` or
+       ``'anchored'`` (offset from the initial boundary).
    * - ``THREE_TERMS_LABEL_WEIGHT``
      - ``-1``
      - VMEX extension

@@ -46,7 +46,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from .errors import TrialRejected, VmecError
+from .errors import TrialRejectedError, VmecError
 from . import freeboundary_normal_subspace as _normal_subspace
 from .freeboundary_three_terms import BoundaryResidual, ThreeTermsConfig, ThreeTermsModel
 from .freeboundary_three_terms_gradient import exact_linearize
@@ -95,13 +95,12 @@ class ThreeTermsMethod:
         ``cold_fit``: the fit without a Jacobian (the seed's) as rounds of Levenberg-Marquardt steps on one fresh
         Jacobian each (``"lm_rounds"``, 2-4 times fewer Jacobians) or SciPy's trust region (``"trust_region"``).
         ``refine_reuse``: the certification of a trial's equilibrium reuses the last factorization of the same
-        boundary while its state moved by less than this, relative (sets
-        :data:`vmex.core.implicit.REFINEMENT_BANDS_REUSE_TOL`, process-wide; ``None`` refactors every step).
-        ``refine_reuse_across``: that reuse extends to a nearby boundary's factorization
-        (:data:`vmex.core.implicit.REFINEMENT_REUSE_ACROSS_BOUNDARIES`; on by default): a fit's evaluations then
-        refine on the last factorization by Krylov steps (12 x 12 ns51: 0.3-0.4 s against 1.75 s), and the fit's
-        Jacobians still factor at their own state.  A full 81-Jacobian fit of opt1 took 2.0 h against 2.9 h, to the
-        same point (objective 1.0556e-4 against 1.0557e-4, B.n 2.37e-5 against 2.41e-5).
+        boundary while its state moved by less than this, relative (:func:`vmex.core.implicit.set_refinement_reuse`
+        for the model's config; ``None`` refactors every step).
+        ``refine_reuse_across``: that reuse extends to a nearby boundary's factorization (on by default): a fit's
+        evaluations then refine on the last factorization by Krylov steps (12 x 12 ns51: 0.3-0.4 s against 1.75 s),
+        and the fit's Jacobians still factor at their own state.  A full 81-Jacobian fit of opt1 took 2.0 h against
+        2.9 h, to the same point (objective 1.0556e-4 against 1.0557e-4, B.n 2.37e-5 against 2.41e-5).
         ``trial_cost_limit``: a trial's fit on the anchor's Jacobian that ends above this multiple of the anchor's
         cost is not near the anchor and continues on a fresh Jacobian.  ``trial_near_seed``: a trial's equilibria
         are seeded from the anchor's certified state; the model's own seed is its latest linearization's and the
@@ -248,7 +247,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
 
     Every trial is the K = 0 boundary of the field and plasma parameters of ``x`` (:class:`ThreeTermsModel`).  Its fit
     is warm-started from the first-order prediction of the latest linearized solution.  A trial without a solution
-    raises :class:`~vmex.core.errors.TrialRejected`.
+    raises :class:`~vmex.core.errors.TrialRejectedError`.
 
     A row ``h`` (loss or quantity) has the design gradient of the implicit function theorem of the boundary least
     squares,
@@ -337,8 +336,8 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         im = model._im
         self.model = model
         self.method = ThreeTermsMethod() if method is None else method
-        im.REFINEMENT_BANDS_REUSE_TOL = self.method.refine_reuse
-        im.REFINEMENT_REUSE_ACROSS_BOUNDARIES = bool(self.method.refine_reuse_across)
+        im.set_refinement_reuse(model.cfg, self.method.refine_reuse,
+                                across_boundaries=bool(self.method.refine_reuse_across))
         self._gate = self.method.seed_gate  # the hybrid polish's boundary-error gate: the seed's, then the trials'
         self._trust = TrustRegion(self.method) if self.method.trust_region else None
         self._linear = None  # the last linearization: x, values, scaled gradients, valley noise
@@ -574,7 +573,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         sol = dict(fit, state=state, mask=mask, params=params_b)
         try:  # the polished fit's values: rows with solves of their own (a vacuum iota, say) can fail here too
             self._fit_jacobian(x, sol)
-        except (VmecError, RuntimeError, TrialRejected) as error:
+        except (VmecError, RuntimeError, TrialRejectedError) as error:
             return self._reject(key, str(error))
         if not np.all(np.isfinite(sol["values"])):  # a row whose own solve did not converge reports NaN
             return self._reject(key, "a row is not finite at this design point")
@@ -615,7 +614,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         sol = self._solve(x)
         if sol is None:
             self.metadata["holder"]["failed_trials"] += 1
-            raise TrialRejected(self._rejections[x.tobytes()])
+            raise TrialRejectedError(self._rejections[x.tobytes()])
         return sol
 
     def _fit_jacobian(self, x, sol):
@@ -638,7 +637,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             try:
                 J, _, _, aux = self.model.linearize(sol["x"], sol["aux"], field, extra=extra)
             except RuntimeError as error:
-                raise TrialRejected(str(error)) from error
+                raise TrialRejectedError(str(error)) from error
             sol.pop("_rebased", None)
             sol.pop("_as_saved", None)
             state, mask, params = aux
@@ -667,7 +666,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             try:
                 J, _, _, aux = model.linearize(sol["x"], sol["aux"], field, extra=extra)
             except RuntimeError as error:  # no linearization at this state
-                raise TrialRejected(str(error)) from error
+                raise TrialRejectedError(str(error)) from error
             state, mask, params = aux
             sol.update(aux=aux, state=state, mask=mask, params=params,
                        rows=np.asarray(model._rows(state, params, field)),
@@ -791,14 +790,14 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
         The trust region is updated from the step.  With label rows they are set again at its fit, where they vanish;
         with the normal-subspace gauge its reference moves to the fit: no value of the point changes.  A candidate whose
         trial was rejected (SLSQP can ask for the gradient at one) raises
-        :class:`~vmex.core.errors.TrialRejected`, which ends that SLSQP run; :func:`vmex.core.optimize.minimize`
+        :class:`~vmex.core.errors.TrialRejectedError`, which ends that SLSQP run; :func:`vmex.core.optimize.minimize`
         restarts it from the accepted point."""
         x = np.asarray(self._x(x), dtype=float)
         key = x.tobytes()
         if key not in self._cache:
             raise ValueError("evaluate the candidate before accepting it")
         if self._cache[key] is None:
-            raise TrialRejected("the optimizer accepted a rejected candidate: " + self._rejections.get(key, ""))
+            raise TrialRejectedError("the optimizer accepted a rejected candidate: " + self._rejections.get(key, ""))
         if self._trust is not None and self.accepted is not None:
             before = self.accepted.parameters
             previous = self._cache.get(before.tobytes())
@@ -849,7 +848,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
 
         sol = self._record(x)
         eq = solve_equilibrium(self.model._im.input_with_params(self.model.fixed, sol["params"]),
-                               initial_state=sol["state"])
+                               initial_state=sol["state"], hot_restart_m0="shift")
         moved = max(float(np.max(np.abs(np.asarray(a) - np.asarray(b)))
                           / max(float(np.max(np.abs(np.asarray(b)))), 1e-300))
                     for a, b in zip(jax.tree.leaves(eq.state), jax.tree.leaves(sol["state"])) if np.size(b))

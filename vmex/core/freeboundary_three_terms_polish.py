@@ -49,7 +49,7 @@ import jax
 import jax.numpy as jnp
 
 from . import freeboundary_three_terms as _fb
-from .errors import TrialRejected
+from .errors import TrialRejectedError
 
 
 def _bidiag_basis(A, AT, rhs, k, stop=0.0, kmin=10):
@@ -166,7 +166,7 @@ def exact_jacobian(problem, x, sol):
     try:
         J, _, _, aux = model.linearize(sol["x"], sol["aux"], field, extra=extra)
     except RuntimeError as error:
-        raise TrialRejected(str(error)) from error
+        raise TrialRejectedError(str(error)) from error
     state, mask, params = aux
     sol.update(aux=aux, state=state, mask=mask, params=params, rows=np.asarray(model._rows(state, params, field)),
                values=np.asarray(problem._rows(state, params, xj)))

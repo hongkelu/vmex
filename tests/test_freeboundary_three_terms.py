@@ -30,7 +30,7 @@ import vmex as vj  # noqa: E402
 from vmex import optimize as opt  # noqa: E402
 from vmex.core import freeboundary_three_terms as fvc  # noqa: E402
 from vmex.core import virtual_casing as vc  # noqa: E402
-from vmex.core.errors import TrialRejected  # noqa: E402
+from vmex.core.errors import TrialRejectedError  # noqa: E402
 from vmex.core.freeboundary_three_terms_problem import ThreeTermsFreeBoundaryProblem, ThreeTermsMethod  # noqa: E402
 
 #: The problem tests below were written for the Gauss-Newton polish and gradient without step control
@@ -402,7 +402,7 @@ def _small_problem(**options):
 @needs_vc
 @pytest.mark.full
 def test_failed_rows_reject_the_trial(monkeypatch):
-    """A design whose loss or quantity rows raise is a rejected trial (TrialRejected, its reason counted), not an
+    """A design whose loss or quantity rows raise is a rejected trial (TrialRejectedError, its reason counted), not an
     error that ends the optimization."""
     problem = _small_problem()
     rows = problem._rows
@@ -412,7 +412,7 @@ def test_failed_rows_reject_the_trial(monkeypatch):
 
     monkeypatch.setattr(problem, "_rows", failing)
     assert problem._solve(problem.x0 + 0.01) is None
-    with pytest.raises(TrialRejected):
+    with pytest.raises(TrialRejectedError):
         problem.fun(problem.x0 + 0.01)
     assert problem.stats["rejection_reasons"] == {"host equilibrium solve failed": 1}
     monkeypatch.setattr(problem, "_rows", rows)
@@ -630,7 +630,7 @@ def test_three_term_problem_gradients_match_resolved_differences(labelling, labe
     problem.accept_x(x0 + 2e-3 * np.eye(2)[1])
     assert problem.accepted_step == 1
     problem.boundary_max_residual = 1e-12  # no fit gets there: the trial is no solution
-    with pytest.raises(TrialRejected):
+    with pytest.raises(TrialRejectedError):
         problem.fun(x0 + 1e-3 * np.eye(2)[0])
 
 

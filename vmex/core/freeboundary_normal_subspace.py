@@ -283,7 +283,7 @@ def maybe_reset_gauge(problem, x) -> bool:
     ``gauge_reset_residual`` and ``gauge_reset_label_ratio`` None): with the normal-share cut no shape direction is
     held, and on a converged QA run (8 x 8, 200 steps) about 40 resets at the earlier thresholds improved nothing.
     """
-    from .errors import TrialRejected, VmecError
+    from .errors import TrialRejectedError, VmecError
     from .freeboundary_three_terms_polish import cold_fit_in_rounds
     from .optimize import _ess_scale
 
@@ -372,7 +372,7 @@ def maybe_reset_gauge(problem, x) -> bool:
     try:
         problem._fit_jacobian(x, new_sol)
         ok = bool(np.all(np.isfinite(np.asarray(new_sol["values"], dtype=float))))
-    except (VmecError, RuntimeError, TrialRejected) as exc:
+    except (VmecError, RuntimeError, TrialRejectedError) as exc:
         problem._log(f"[normal_subspace] linearization after gauge reset failed: {exc}")
         ok = False
 
@@ -437,7 +437,7 @@ def relabel(problem, x) -> bool:
     (dropped where the subspace moved), so ``ThreeTermsMethod.curvature_every`` applies across re-labels.  Returns
     ``True`` if the reference moved (the point is then rebased), else ``False``.
     """
-    from .errors import TrialRejected, VmecError
+    from .errors import TrialRejectedError, VmecError
     from .freeboundary_three_terms_polish import cold_fit_in_rounds
     from .optimize import _ess_scale
 
@@ -552,7 +552,7 @@ def relabel(problem, x) -> bool:
     try:
         problem._fit_jacobian(x, new_sol)
         ok = bool(np.all(np.isfinite(np.asarray(new_sol["values"], dtype=float))))
-    except (VmecError, RuntimeError, TrialRejected) as exc:
+    except (VmecError, RuntimeError, TrialRejectedError) as exc:
         problem._log(f"[normal_subspace] linearization after the re-label failed: {exc}")
         ok = False
     if not ok:

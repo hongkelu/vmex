@@ -899,8 +899,9 @@ class VmecInput:
         set_(self, "lthree_terms", bool(self.lthree_terms))
         set_(self, "three_terms_labelling", str(self.three_terms_labelling).strip().lower())
         set_(self, "three_terms_label_weight", float(self.three_terms_label_weight))
-        if self.three_terms_labelling not in ("flat_arc", "equal_arc", "anchored"):
-            raise ValueError("THREE_TERMS_LABELLING must be 'flat_arc', 'equal_arc' or 'anchored'")
+        labellings = ("flat_arc", "normal_subspace", "equal_arc", "anchored", "equal_arc_follow")
+        if self.three_terms_labelling not in labellings:
+            raise ValueError(f"THREE_TERMS_LABELLING must be one of {labellings}")
 
         # readin.f stops at the first nonpositive or decreasing entry; later
         # values are outside multi_ns_grid and never reach runvmec.f.

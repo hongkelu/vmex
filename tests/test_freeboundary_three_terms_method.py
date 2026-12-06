@@ -15,7 +15,7 @@ jax.config.update("jax_enable_x64", True)
 
 import vmex as vj  # noqa: E402
 from vmex import optimize as opt  # noqa: E402
-from vmex.core.errors import TrialRejected  # noqa: E402
+from vmex.core.errors import TrialRejectedError  # noqa: E402
 from vmex.core.freeboundary_three_terms_gradient import low_rank_hessian, weak_subspace  # noqa: E402
 from vmex.core.freeboundary_three_terms_polish import _bidiag_basis  # noqa: E402
 from vmex.core.freeboundary_three_terms_problem import ThreeTermsFreeBoundaryProblem, ThreeTermsMethod  # noqa: E402
@@ -238,12 +238,12 @@ def test_default_method_gradient_matches_resolved_differences_and_steps():
 @needs_vc
 @pytest.mark.full
 def test_accepting_a_rejected_candidate_is_a_rejected_trial():
-    """SLSQP can ask for the gradient at a candidate whose trial was rejected: ``accept_x`` raises TrialRejected
+    """SLSQP can ask for the gradient at a candidate whose trial was rejected: ``accept_x`` raises TrialRejectedError
     (``minimize`` then restarts from the accepted point) instead of an error that ends the run."""
     problem = _problem(method=ThreeTermsMethod(gradient="gauss_newton", polish="gauss_newton"))
     x = problem.x0 + 0.5
     assert problem._solve(x) is None
-    with pytest.raises(TrialRejected, match="rejected candidate"):
+    with pytest.raises(TrialRejectedError, match="rejected candidate"):
         problem.accept_x(x)
     problem.close()
 

@@ -81,7 +81,7 @@ Each was tried on `hard-labelling` and is off in the method; the commits stay th
 - The speed-ups above (pending the memory bound).
 - `ThreeTermsMethod`'s defaults are the tokamak-start runs' settings; other cases (QA, QH, QI-W7X, X-point, pwO)
   ran with the V2 cap 0.04 and no shaping phase, which `--trust-max 0.04 --shaping none` restores.
-- Tests: the branch's tests run on lhk0-7's CPU (never on a laptop). The first run (before the last fixes) is being
+- Tests: the branch's tests run on a GPU or CPU server (never on a laptop). The first run (before the last fixes) is being
   read and its failures fixed; until that note is gone from this list, treat the branch as not yet test-clean.
 - The GPU validation of this branch against the frozen checkpoint (same case, same start, step by step) is to be
   done.

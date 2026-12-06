@@ -78,7 +78,7 @@ from solvax import (
 )
 
 from .device import AUTO
-from .errors import AdjointSolveError, TrialRejected, VmecConvergenceError
+from .errors import AdjointSolveError, TrialRejectedError, VmecConvergenceError
 from .input import VmecInput
 from .multigrid import solve_multigrid
 from .solver import (
@@ -2231,7 +2231,7 @@ def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
         As for :func:`scipy.optimize.minimize`; constraints are
         :class:`~scipy.optimize.LinearConstraint` or
         :class:`~scipy.optimize.NonlinearConstraint` with an analytic
-        Jacobian. A constraint value that raises :class:`~vmex.core.errors.TrialRejected`
+        Jacobian. A constraint value that raises :class:`~vmex.core.errors.TrialRejectedError`
         reports a point far outside its bounds.
     callback:
         Called after each accepted step with ``x``, or with an
@@ -2268,7 +2268,7 @@ def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
         try:
             result = _slsqp_run(problem, x0=x0, bounds=bounds, constraints=constraints, callback=callback,
                                 options=dict(options, maxiter=budget - steps), tol=tol)
-        except TrialRejected as error:  # a restart whose accepted start has no gradient ends the run there
+        except TrialRejectedError as error:  # a restart whose accepted start has no gradient ends the run there
             if result is None:
                 raise
             result.stop_reason, result.message = "accepted_point_rejected", str(error)
@@ -2336,7 +2336,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
                     result = np.asarray(c.fun(start+scales*u))
                     size[0] = result.size
                     return result
-                except TrialRejected:
+                except TrialRejectedError:
                     # Values can reject a line-search probe; never fabricate its Jacobian.
                     # Scalar bounds take the row size of the last solved evaluation.
                     lo, hi = np.broadcast_arrays(c.lb, c.ub, np.empty(size[0]))[:2]
@@ -2409,7 +2409,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
         nfev += 1
         try:
             return problem.fun(start+scales*u)
-        except TrialRejected:
+        except TrialRejectedError:
             return np.inf
 
     def jac(u):
@@ -2430,7 +2430,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
         if getattr(result, "jac", None) is not None:
             result.jac = np.asarray(result.jac)/scales
         result.stop_reason = None
-    except (_Stop, TrialRejected) as error:
+    except (_Stop, TrialRejectedError) as error:
         reason = str(error) if isinstance(error, _Stop) else "equilibrium_trial_rejected"
         result = OptimizeResult(success=False, status=99, message=str(error),
             stop_reason=reason, nit=accepted_steps, nfev=nfev, njev=njev)

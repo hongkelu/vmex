@@ -155,17 +155,19 @@ Free boundary
 .. automodule:: vmex.core.freeboundary_three_terms_problem
    :members: ThreeTermsFreeBoundaryProblem, ThreeTermsMethod
 
+.. automodule:: vmex.core.coil_design
+   :members: CoilDesign, CoilLimits, coil_constraint
+
+.. The three-term problem's internals (its gradient, polish, step control and normal-subspace gauge) are
+   documented in their modules' docstrings only; they are not public API.
+
 .. automodule:: vmex.core.freeboundary_three_terms_gradient
-   :members: exact_linearize, weak_subspace, curvature_probes, low_rank_hessian
 
 .. automodule:: vmex.core.freeboundary_three_terms_polish
-   :members: hybrid_polish, cold_fit_in_rounds
 
 .. automodule:: vmex.core.freeboundary_three_terms_steps
-   :members: TrustRegion
 
 .. automodule:: vmex.core.freeboundary_normal_subspace
-   :members: gauge, rebase, maybe_reset_gauge, normal_basis
 
 .. automodule:: vmex.core.extender
    :members:

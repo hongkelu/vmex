@@ -1052,11 +1052,11 @@ class _Stateful(FunctionProblem):
     """``sum(x**power)`` with an accepted point, as the free-boundary problems keep one; ``reject`` refuses trials."""
 
     def __init__(self, x0, reject=lambda x: False, power=2, **kwargs):
-        from vmex.core.errors import TrialRejected
+        from vmex.core.errors import TrialRejectedError
 
         def value_and_grad(x):
             if reject(x):
-                raise TrialRejected("no equilibrium here")
+                raise TrialRejectedError("no equilibrium here")
             return float(np.sum(x**power)), power * x**(power - 1)
         super().__init__(np.asarray(x0, dtype=float), value_and_grad=value_and_grad,
                          fun=lambda x: value_and_grad(x)[0], **kwargs)
@@ -1072,7 +1072,7 @@ def test_shared_minimize_counts_accepted_steps_of_a_stateful_problem():
     (or, for a constraint, a point far outside its bounds) that SLSQP backs off from."""
     from scipy.optimize import Bounds, NonlinearConstraint
     from vmex import optimize as opt
-    from vmex.core.errors import TrialRejected
+    from vmex.core.errors import TrialRejectedError
 
     p = _Stateful([3., 4.], power=4, bounds=([-5., -5.], [5., 5.]))
     result = opt.minimize(p, method="SLSQP", x0=p.x0, options=dict(maxiter=2))
@@ -1087,7 +1087,7 @@ def test_shared_minimize_counts_accepted_steps_of_a_stateful_problem():
 
     def rows(x):
         if far(x):
-            raise TrialRejected("no equilibrium here")
+            raise TrialRejectedError("no equilibrium here")
         return np.array([x[0] - x[1]])
 
     q = _Stateful([3., 4.], reject=far)
@@ -1113,7 +1113,7 @@ def test_shared_minimize_restarts_slsqp_after_a_rejected_trial():
     """A rejected Jacobian request ends SciPy's run, and the optimization continues from the accepted point with the
     remaining step budget, as long as the rejected run made progress."""
     from vmex import optimize as opt
-    from vmex.core.errors import TrialRejected
+    from vmex.core.errors import TrialRejectedError
 
     def problem():
         calls = []
@@ -1121,7 +1121,7 @@ def test_shared_minimize_restarts_slsqp_after_a_rejected_trial():
         def value_and_grad(x):
             calls.append(1)
             if len(calls) == 7:  # one rejected Jacobian, after two accepted steps (each a Jacobian and a promotion)
-                raise TrialRejected("no equilibrium here")
+                raise TrialRejectedError("no equilibrium here")
             return float(np.sum(x**4)), 4 * x**3
 
         q = _Stateful([3., 4.])

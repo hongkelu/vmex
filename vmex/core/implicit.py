@@ -358,6 +358,11 @@ class ImplicitConfig:
     #: unchanged, only the iteration count drops).  Makes the callback
     #: stateful across calls, so keep False for one-shot/diagnostic use.
     hot_restart: bool = False
+    #: how a hot-restart seed is moved onto the trial's boundary
+    #: (:func:`vmex.core.solver.hot_restart_state`'s ``m0``): ``"linear"``
+    #: ramps the m = 0 change in ``s`` from a fixed axis, ``"shift"`` moves
+    #: every surface and the axis by it.
+    hot_restart_m0: str = "linear"
     #: the RESOLVED placement device (a ``jax.Device``) or ``None``.  Carried
     #: in the static config so every stage of the operation — the
     #: ``pure_callback`` host solve (which runs on a runtime worker thread
@@ -411,6 +416,7 @@ def make_config(
     max_fsq_ratio: float = 1.0e2,
     hot_restart: bool = False,
     device: Any = None,
+    hot_restart_m0: str = "linear",
 ) -> ImplicitConfig:
     """Build the static config; ``resolution`` is the (final-stage) grid.
 
@@ -435,6 +441,8 @@ def make_config(
     refine_tol = float(refine_tol)
     if not refine_tol > 0.0:
         raise ValueError("refine_tol must be positive or numpy.inf")
+    if hot_restart_m0 not in ("linear", "shift"):
+        raise ValueError(f"hot_restart_m0 must be 'linear' or 'shift', got {hot_restart_m0!r}")
     return _canonical_config(ImplicitConfig(
         inp=inp, resolution=resolution, ftol=float(ftol),
         max_iterations=int(max_iterations), mode=str(mode),
@@ -448,6 +456,7 @@ def make_config(
         refine_tol=refine_tol,
         max_fsq_ratio=float(max_fsq_ratio),
         hot_restart=bool(hot_restart), device=device,
+        hot_restart_m0=str(hot_restart_m0),
     ))
 
 
@@ -1527,13 +1536,13 @@ def _host_solve(cfg: ImplicitConfig, params: ImplicitParams) -> SolveResult:
             inp2, ns_array=ns_arr, ftol_array=ftol_arr, mode=cfg.mode,
             lconm1=cfg.lconm1, raise_on_max_iterations=False,
             initial_state=init, use_fft=False,
-                device=solver_device)
+                device=solver_device, hot_restart_m0=cfg.hot_restart_m0)
     else:
         run = lambda init: solve(  # noqa: E731
             inp2, cfg.resolution, ftol=cfg.ftol,
             max_iterations=cfg.max_iterations, mode=cfg.mode,
             lconm1=cfg.lconm1, initial_state=init, use_fft=False,
-                device=solver_device)
+                device=solver_device, hot_restart_m0=cfg.hot_restart_m0)
     # Seed ladder: perturbation prediction -> plain hot restart -> cold.
     # A bad warm seed must not fail the trial (only the initial guess is at
     # stake — every rung converges to the same fixed point), whether it
@@ -2038,21 +2047,27 @@ def _refine_block_factors(cfg: ImplicitConfig, params: ImplicitParams,
 #: pay (0.2 s each, 92% in the 3 * block_size colored JVP probes).
 _BANDS_REUSE_TOL = 1.0e-2
 
-#: The refinement's own steps (a call of :func:`_block_bands` with ``z``) reuse the last factorization of the same
-#: config and the same parameters (the same boundary) while the masked state moved by less than this, relative;
-#: ``None`` (the default) refactors at every step.  The refinement is certified by the exact operator, so a nearby
-#: factorization costs only Krylov iterations.  Process-wide: the three-term single stage sets it
-#: (``ThreeTermsMethod.refine_reuse``, 1e-2).  Only the same boundary's: a nearby boundary's factors once
-#: preconditioned a 12 x 12 stored-bands pullback to an adjoint residual of 1e4.
-REFINEMENT_BANDS_REUSE_TOL: float | None = None
+#: Per-config reuse of factorizations in the refinement's own steps (:func:`set_refinement_reuse`).
+_REFINEMENT_REUSE: weakref.WeakKeyDictionary[ImplicitConfig, tuple[float | None, bool]] = weakref.WeakKeyDictionary()
 
-#: With this set, the refinement's own steps (only those) also reuse a nearby boundary's factorization, within
-#: :data:`REFINEMENT_BANDS_REUSE_TOL` of the masked state.  It is only a preconditioner there: the refinement is
-#: certified on the exact operator, so a stale factorization costs Krylov iterations, not accuracy.  Every exact
-#: consumer (the three-term model's linearization and stored bands, hence its pullbacks) asks for the factorization
-#: at its own state and drops any other.  A free-boundary evaluation at 12 x 12 on 51 surfaces spent 1.57 of its
-#: 1.75 s refactoring for a trial boundary 1e-5 to 1e-3 from the last.  Process-wide (``ThreeTermsMethod.refine_reuse_across``).
-REFINEMENT_REUSE_ACROSS_BOUNDARIES: bool = False
+
+def set_refinement_reuse(cfg: ImplicitConfig, tol: float | None, *, across_boundaries: bool = False) -> None:
+    """Let the refinement's own steps of ``cfg`` (a call of :func:`_block_bands` with ``z``) reuse the last
+    factorization while the masked state moved by less than ``tol``, relative (``None``, the default, refactors at
+    every step).
+
+    The refinement is certified by the exact operator, so a nearby factorization costs only Krylov iterations.  By
+    default only the same boundary's factorization is reused: a nearby boundary's factors once preconditioned a
+    12 x 12 stored-bands pullback to an adjoint residual of 1e4.  ``across_boundaries=True`` also reuses a nearby
+    boundary's factorization there, as a preconditioner only: every exact consumer (the three-term model's
+    linearization and stored bands, hence its pullbacks) asks for the factorization at its own state and drops any
+    other.  A free-boundary evaluation at 12 x 12 on 51 surfaces spent 1.57 of its 1.75 s refactoring for a trial
+    boundary 1e-5 to 1e-3 from the last.  The three-term single stage sets it
+    (:class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsMethod`'s ``refine_reuse``).
+    """
+    if tol is not None and not float(tol) > 0.0:
+        raise ValueError("the refinement reuse tolerance must be positive or None")
+    _REFINEMENT_REUSE[cfg] = (None if tol is None else float(tol), bool(across_boundaries))
 
 #: Relative residual the Jacobian's backsolve iterates to on supplied bands.
 _STALE_BANDS_RTOL = 1.0e-12
@@ -2131,8 +2146,9 @@ def _block_bands(cfg: ImplicitConfig, params: ImplicitParams,
     zp = np.concatenate([np.ravel(np.asarray(a) * np.asarray(m)) for a, m in zip(
         jax.tree.leaves(arguments[0]), jax.tree.leaves(arguments[3]))])
     hit = _LAST_BANDS.get(cfg)
-    tol = _BANDS_REUSE_TOL if z is None else REFINEMENT_BANDS_REUSE_TOL
-    same = hit is not None and (hit[0] == key or (z is not None and REFINEMENT_REUSE_ACROSS_BOUNDARIES))
+    reuse_tol, across = _REFINEMENT_REUSE.get(cfg, (None, False))
+    tol = _BANDS_REUSE_TOL if z is None else reuse_tol
+    same = hit is not None and (hit[0] == key or (z is not None and across))
     if tol is not None and same and (
             zp.shape == hit[1].shape and np.linalg.norm(zp - hit[1]) <= tol * np.linalg.norm(zp)):
         _count(cfg, block_bands_reused=1)
@@ -2233,8 +2249,8 @@ def _refined_state(cfg: ImplicitConfig, params: ImplicitParams,
                 if stalled >= 2 or (float(linear) > _REFINE_MIN_PROGRESS
                                     and residual >= previous):
                     break
-            # A reused factorization (REFINEMENT_BANDS_REUSE_TOL, across boundaries with
-            # REFINEMENT_REUSE_ACROSS_BOUNDARIES) is only a preconditioner: where its steps
+            # A reused factorization (set_refinement_reuse, possibly a nearby boundary's)
+            # is only a preconditioner: where its steps
             # miss ``tol``, the block phase runs once more on this iterate's own factorization
             # rather than leave the anchor uncertified.
             if best <= tol or not reused or attempt:

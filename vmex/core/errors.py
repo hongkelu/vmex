@@ -299,7 +299,7 @@ class MgridNotFoundError(VmecError):
 
 
 @dataclass
-class TrialRejected(VmecError):
+class TrialRejectedError(VmecError):
     """An optimizer trial point could not be solved or certified.
 
     Raised by :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem` for an

@@ -509,9 +509,12 @@ def solve_free_boundary_three_terms(
     that fit (:meth:`ThreeTermsModel.set_label_rows`), where they vanish, and the fit goes on from there under
     them.  A ``previous`` result keeps its rows.
     """
+    from .._compat import require_x64
     from .freeboundary import _resolve_mgrid
     from .mgrid import MgridField
     from .optimize import solve_equilibrium
+
+    require_x64()
 
     config = ThreeTermsConfig() if config is None else config
     if bool(inp.lasym):
@@ -562,7 +565,8 @@ def solve_free_boundary_three_terms(
                  f"sheet current {residual.sheet_current:.2e}"
                  + ("" if largest <= config.max_residual else f" (above the accepted {config.max_residual:.0e})")),
         cost=float(0.5 * out["rows"] @ out["rows"]), nfev=int(out["nfev"]), njev=int(out["njev"]), x=out["x"],
-        jacobian=out["jacobian"], input=boundary, equilibrium=solve_equilibrium(boundary, initial_state=state),
+        jacobian=out["jacobian"], input=boundary,
+        equilibrium=solve_equilibrium(boundary, initial_state=state, hot_restart_m0="shift"),
         model=model, aux=out["aux"])
 
 
@@ -636,7 +640,6 @@ class ThreeTermsModel:
             label_weight = LABEL_WEIGHTS[labelling]
         # "normal_subspace" (alias "hard"): no labelling rows; the problem gives the model normal-subspace coordinates
         self.normal_subspace = labelling in ("normal_subspace", "hard") and not fixed_boundary
-        self.hard_labelling = self.normal_subspace  # backwards-compatible alias
         if not label_weight or fixed_boundary:  # no labelling rows (a fixed boundary has no labelling to fix)
             labelling, label_weight = "none", 0.0
         self.label_normal_share = float(label_normal_share)
@@ -655,7 +658,7 @@ class ThreeTermsModel:
         device = jax.devices()[0]
 
         def configure(deck):
-            cfg = im.make_config(deck, multigrid=True, hot_restart=True)
+            cfg = im.make_config(deck, multigrid=True, hot_restart=True, hot_restart_m0="shift")
             self.cfg = cfg = im._canonical_config(replace(cfg, device=device))
             self.params0 = im.params_from_input(deck, device=device)
             im._template_runtime(cfg)
@@ -733,7 +736,7 @@ class ThreeTermsModel:
             tangent = e_theta / (length * jnp.mean(length))[None]
         scale = jnp.repeat(jnp.asarray(weights, dtype=float), jnp.asarray([1, 1, 3]))[:, None, None]
         # A closed curve inside the coils for G_coil: the seed's magnetic axis.
-        axis = _axis_loop(solve_equilibrium(fixed, initial_state=state).wout)
+        axis = _axis_loop(solve_equilibrium(fixed, initial_state=state, hot_restart_m0="shift").wout)
 
         def rows_at(state, runtime, field):
             values, area, gamma = _interface_terms(fixed, state, field, runtime=runtime, nphi=nphi, ntheta=ntheta,

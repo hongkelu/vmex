@@ -2224,6 +2224,7 @@ def solve_free_boundary(
     jacobian_retries: int = 2,
     use_fft: bool | None = None,
     position_control: PositionControl | bool | None = None,
+    three_terms: Any = None,
 ) -> SolveResult:
     """Single-grid free-boundary solve (``eqsolve.f`` + ``funct3d.f`` IVAC0).
 
@@ -2246,7 +2247,35 @@ def solve_free_boundary(
     the external field so a current-carrying plasma stays at a target radius
     when the coil field is radially unstable; the converged correction is
     ``result.position_control``.
+
+    ``three_terms`` (a :class:`~vmex.core.freeboundary_three_terms.ThreeTermsConfig`
+    or ``True`` for its defaults; ``None`` follows the deck's ``LTHREE_TERMS``,
+    ``False`` forces it off) replaces NESTOR by the three plasma-vacuum
+    interface conditions, as in
+    :func:`vmex.core.multigrid.solve_free_boundary_multigrid`, on this single
+    grid (``resolution``, ``ftol`` and ``max_iterations`` as for NESTOR).
+    ``result.three_terms`` holds the fit; the solver controls other than the
+    grid, the external field, ``verbose``/``emit`` and ``device`` do not apply.
     """
+    from .freeboundary_three_terms import resolve_three_terms
+    three_terms = resolve_three_terms(three_terms, inp)
+    if three_terms is not None:
+        if initial_state is not None:
+            raise NotImplementedError("three_terms starts from the deck boundary; set it on inp instead of "
+                                      "passing initial_state")
+        from .multigrid import _solve_three_terms
+        if external_field is None:
+            external_field = _external_field_from_input(inp, mgrid_path)
+        if resolution is None:
+            resolution = free_boundary_resolution(inp, external_field)
+        result = _solve_three_terms(
+            inp, three_terms, ns_array=[int(resolution.ns)],
+            ftol_array=[float(np.ravel(inp.ftol_array)[0]) if ftol is None else float(ftol)],
+            niter_array=[int(np.ravel(inp.niter_array)[0]) if max_iterations is None else int(max_iterations)],
+            mgrid_path=mgrid_path, external_field=external_field, verbose=verbose, emit=emit, device=device)
+        if error_on_no_convergence and not bool(result.converged):
+            raise VmecConvergenceError(f"three-term free boundary did not converge: {result.three_terms.message}")
+        return result
     if resolution is None:
         # The angular grid depends on the field table (VMEC2000's NZETA
         # divisibility rule), so the field must be loaded before the

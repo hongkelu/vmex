@@ -63,6 +63,9 @@ from .problem import FunctionProblem
 #: 2e-4 of a polish to 1e-9.  With ``flat_arc`` label rows each round first sets them at its start (follow).
 #: GRADIENT_POLISH_ROUNDS only guards against a polish that never ends.
 GRADIENT_POLISH_ROUNDS = 100
+#: How a polish ends when it could not converge its fit (``ThreeTermsMethod.reject_unconverged`` rejects such a trial):
+#: its rounds ran out while it still moved, or its linear algebra failed.
+UNCONVERGED_POLISH = ("capped", "linear algebra failed")
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,11 @@ class ThreeTermsMethod:
         than the gate in ``gate_rounds`` rounds: ``seed_gate`` for the seed (or restart) point, ``trial_gate`` for
         the trials (a trial then stays at its prediction unless a real correction is needed; the gate also scales
         the valley noise).  ``hybrid_*``: its rounds, Krylov basis, preconditioner refreshes and finishing fits.
+        ``reject_unconverged`` (on by default): a trial whose polish could not converge its fit (its rounds ran out
+        while it still moved, or its linear algebra failed; :data:`UNCONVERGED_POLISH`) is rejected, so every
+        accepted point is a converged free boundary.  This is the acceptance test of a trial; the residual cap
+        ``boundary_max_residual`` of :meth:`ThreeTermsFreeBoundaryProblem.from_loss` is optional on top of it (a
+        converged fit at few modes may keep a sheet current near 1e-3 of |B| from truncation alone).
     Fits
         ``cold_fit``: the fit without a Jacobian (the seed's) as rounds of Levenberg-Marquardt steps on one fresh
         Jacobian each (``"lm_rounds"``, 2-4 times fewer Jacobians) or SciPy's trust region (``"trust_region"``).
@@ -145,6 +153,7 @@ class ThreeTermsMethod:
     polish: str = "hybrid"
     cold_fit: str = "lm_rounds"
     polish_tol: float = 1e-6
+    reject_unconverged: bool = True
     seed_gate: float = 1e-3
     trial_gate: float = 1e-2
     gate_rounds: int = 2
@@ -296,8 +305,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             A trial's boundary fit stops at a relative cost change of ``boundary_ftol`` or after ``boundary_max_nfev``
             evaluations.  Each gradient first polishes its trial's fit with its own Jacobian.
         ``boundary_max_residual``
-            Caps the trials.  When set, a fit that ends with any :class:`BoundaryResidual` term above it is no
-            solution: the trial tries its next start, or is rejected.
+            An optional cap on the trials (``None``, no cap, is the usual choice: a trial is accepted when its fit
+            converges, ``ThreeTermsMethod.reject_unconverged``).  When set, a warm fit that ends with any
+            :class:`BoundaryResidual` term above it is no solution: the trial tries its next start, or is rejected.
         ``boundary_start``
             A run's final WOUT, or a deck.  It gives a fitted boundary and, with ``bootstrap``, its current.  This is
             the seed design's boundary as it is, re-fitted only if it misses ``boundary_start_max_residual`` (default
@@ -643,6 +653,9 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
             self._fit_jacobian(x, sol)
         except (VmecError, RuntimeError, TrialRejectedError) as error:
             return self._reject(key, str(error))
+        if self.method.reject_unconverged and sol.get("polish_end") in UNCONVERGED_POLISH:
+            # every accepted point is a converged free boundary: a fit its polish could not converge is no solution
+            return self._reject(key, f"the trial's free boundary did not converge (polish: {sol['polish_end']})")
         if not np.all(np.isfinite(sol["values"])):  # a row whose own solve did not converge reports NaN
             return self._reject(key, "a row is not finite at this design point")
         if self._trust is not None and self.accepted is not None:
@@ -766,6 +779,7 @@ class ThreeTermsFreeBoundaryProblem(FunctionProblem):
                 self._count("polish_rounds")
             else:
                 self._count("polish_capped")  # still moving after the last round: a trial here may move a little
+                sol["polish_end"] = "capped"
         finally:
             if follow and held is not None and model._labels is not held:  # the next trial fits under the
                 model._labels, model._last_linearize = held, None  # accepted point's rows

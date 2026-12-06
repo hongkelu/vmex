@@ -140,13 +140,14 @@ class ThreeTermsMethod:
         values keep moving as long as its cost falls (a 12 x 12 ns51 design: the objective rose 3.7 % in the last
         2.5 h of a 3 h fit; in another run four re-labels moved it 56 %), so every accepted point is a converged
         one.
-        ``relabel_settle``, ``relabel_settle_rounds``: the re-label also ends, as almost converged, once B.n, p, K,
-        the objective and every constraint value have each changed by at most ``relabel_settle`` (relative) per round
-        over the last ``relabel_settle_rounds`` rounds (None: off).  A warm 12 x 12 re-label otherwise ran 35 more
-        rounds (75 min) in the labelling valley's tail for B.n unchanged to four digits, values within 7.7e-6 and the
-        objective -0.8 %; on the logs of full gauge-free fits (12 x 12 to 20 x 20, cold and warm) the rule at 1e-3
-        over 3 rounds never stopped a fit still converging (B.n or the objective moving 0.1-2 % a round), and where
-        it stopped, B.n moved at most 0.3 % and the objective 0.6 % in the rounds it saved.
+        ``relabel_values_rtol``, ``relabel_values_rounds``: the re-label also ends once its values have converged: B.n,
+        p, K, the objective and every constraint value have each changed by at most ``relabel_values_rtol`` (relative)
+        per round over the last ``relabel_values_rounds`` rounds (None: off; the stop reason reads ``"values converged
+        at 1e-03"``). The boundary error then matches a fully converged re-label to 0.2 % (12 x 12 A/B). A warm 12 x 12
+        re-label otherwise ran 35 more rounds (75 min) in the labelling valley's tail for B.n unchanged to four digits,
+        values within 7.7e-6 and the objective -0.8 %; on the logs of full gauge-free fits (12 x 12 to 20 x 20, cold and
+        warm) the rule at 1e-3 over 3 rounds never stopped a fit still converging (B.n or the objective moving 0.1-2 % a
+        round), and where it stopped, B.n moved at most 0.3 % and the objective 0.6 % in the rounds it saved.
         ``gauge_reset_*``: the earlier threshold-triggered full-mode refit (off by default).
     ``verbose``
         Report each trial's polish, gradient and step control through the problem's ``emit``
@@ -196,8 +197,8 @@ class ThreeTermsMethod:
     relabel_rounds: int = 80
     relabel_boundary_only: bool = True
     relabel_restart: float = 1e-5
-    relabel_settle: float | None = 1e-3
-    relabel_settle_rounds: int = 3
+    relabel_values_rtol: float | None = 1e-3
+    relabel_values_rounds: int = 3
     box_bounds: str | None = None
     verbose: bool = False
 
@@ -214,8 +215,9 @@ class ThreeTermsMethod:
             raise ValueError("shaping must be None or (violation, box), both positive")
         if self.box_bounds not in (None, "shaping", "always"):
             raise ValueError(f"box_bounds must be None, 'shaping' or 'always', got {self.box_bounds!r}")
-        if self.relabel_settle is not None and not (self.relabel_settle > 0.0 and self.relabel_settle_rounds >= 1):
-            raise ValueError("relabel_settle must be None or positive, with relabel_settle_rounds >= 1")
+        if self.relabel_values_rtol is not None and not (self.relabel_values_rtol > 0.0
+                                                          and self.relabel_values_rounds >= 1):
+            raise ValueError("relabel_values_rtol must be None or positive, with relabel_values_rounds >= 1")
 
     @classmethod
     def gauss_newton(cls, **changes) -> "ThreeTermsMethod":

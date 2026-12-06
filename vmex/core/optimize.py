@@ -65,7 +65,7 @@ import warnings
 from dataclasses import dataclass
 from functools import cached_property
 from threading import RLock
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
@@ -205,6 +205,7 @@ __all__ = [
     "resample_current_profile",
     "least_squares",
     "minimize",
+    "StatefulProblem",
     "RedlBootstrapMismatch",  # noqa: F822 - provided lazily by __getattr__ below
     "BootstrapFiniteNuResidual",  # noqa: F822 - provided lazily by __getattr__ below
     "quasi_isodynamic_residual",  # noqa: F822 - provided lazily by __getattr__ below
@@ -2208,16 +2209,42 @@ def least_squares(
 _REJECTED_CONSTRAINT_OFFSET = 1e6
 
 
+@runtime_checkable
+class StatefulProblem(Protocol):
+    """A :class:`FunctionProblem` whose values depend on the points an optimizer accepted.
+
+    :func:`minimize` drives such a problem (for example
+    :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem`,
+    whose trial equilibria are seeded from the accepted one) through:
+
+    - ``accepted.parameters``: the accepted point, where SLSQP must start;
+    - :meth:`accept_x`: called when SLSQP takes an evaluated point as its
+      next major iterate, before that point's gradient is read;
+    - optionally ``trust_bounds()``: ``(lower, upper)`` in the problem's
+      units, bounds on SLSQP's steps around the accepted point (read at
+      every start), or ``None``.
+
+    Any problem may also define ``default_constraints()``: the constraints
+    :func:`minimize` applies when it is given none.
+    """
+
+    accepted: Any
+
+    def accept_x(self, x) -> bool | None:
+        """Promote the evaluated point ``x``; ``True`` when what the problem reports at ``x`` changed with it (a
+        moved trust box, a re-label), so that SLSQP's record of it is stale and SLSQP restarts from ``x``.  Raise
+        :class:`~vmex.core.errors.TrialRejectedError` for a point it cannot accept."""
+
+
 def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
                       constraints=(), callback=None, options=None, tol=None):
     """Run SciPy SLSQP on a :class:`FunctionProblem` in scaled coordinates.
 
     SciPy iterates on ``u = (x - x0) / problem.scales``; bounds, constraints,
     callbacks and the returned ``x``/``jac`` stay in the problem's units. A
-    problem exposing ``accept_x`` (a stateful problem such as
-    :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem`)
-    must start at its accepted point, and each SLSQP major iterate is promoted
-    with ``accept_x`` when its Jacobian is requested.
+    :class:`StatefulProblem` must start at its accepted point, and each SLSQP
+    major iterate is promoted with ``accept_x`` when its Jacobian is
+    requested.
 
     Parameters
     ----------
@@ -2261,7 +2288,7 @@ def _minimize_problem(problem, *, x0=None, method="SLSQP", bounds=None,
     if not constraints and hasattr(problem, "default_constraints"):
         constraints = problem.default_constraints()
     options = dict(options or {})
-    if getattr(problem, "accept_x", None) is None:
+    if not isinstance(problem, StatefulProblem):
         return _slsqp_run(problem, x0=x0, bounds=bounds, constraints=constraints, callback=callback,
                           options=options, tol=tol)
     budget, steps, counts = int(options.get("maxiter", 100)), 0, dict(nfev=0, njev=0)
@@ -2297,7 +2324,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
     if (start.shape != scales.shape or start.ndim != 1 or not np.all(np.isfinite(start))
             or not np.all(np.isfinite(scales) & (scales > 0))):
         raise ValueError("x0 must be finite and match finite positive problem scales")
-    promote = getattr(problem, "accept_x", None)
+    promote = problem.accept_x if isinstance(problem, StatefulProblem) else None
     if promote is not None and not np.array_equal(start, problem.accepted.parameters):
         raise ValueError("stateful minimization must start at the accepted equilibrium")
     budget = int(options.get("maxiter", 100))
@@ -2353,7 +2380,7 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
     accepted = start.copy()
     value, gradient = problem.value_and_grad(accepted)
     accepted_value, accepted_gradient = value, np.asarray(gradient).copy()
-    trust = getattr(problem, "trust_bounds", None)
+    trust = getattr(problem, "trust_bounds", None) if promote is not None else None
     trust = None if trust is None else trust()
     if trust is not None:  # the problem's trust box around its accepted point (at its linearization, just made)
         lo, hi = ((np.asarray(b, dtype=float) - start) / scales for b in trust)
@@ -2375,9 +2402,12 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
         x = start + np.asarray(u)*scales
         if np.array_equal(x, accepted):
             return
+        restart_after = False
         if promote is not None:  # before the gradient: promotion sets what the problem linearizes
             problem.fun(x)  # cache hit in the normal path; avoids ValueError if SLSQP backtracks to an uncached u
-            promote(x)
+            # True: the problem changed the accepted point's values (a re-label) or its trust box, which SLSQP's
+            # own record of them and its bounds do not know: it restarts from the point
+            restart_after = bool(promote(x))
             # the problem's point from here on, even if its gradient is rejected
             accepted, accepted_gradient, accepted_value = x.copy(), np.full(x.size, np.nan), problem.fun(x)
             accepted_steps += 1
@@ -2386,12 +2416,6 @@ def _slsqp_run(problem, *, x0, bounds, constraints, callback, options, tol):
             accepted_value, current_gradient = problem.value_and_grad(x)
             accepted, accepted_steps = x.copy(), accepted_steps + 1
         accepted_gradient = np.asarray(current_gradient).copy()
-        if promote is not None and getattr(problem, "_restart_optimizer", False):
-            # the problem changed the accepted point's values (a re-label): SLSQP's own record of them is stale
-            problem._restart_optimizer = False
-            restart_after = True
-        else:
-            restart_after = False
         if callback is not None:
             try:
                 if set(inspect.signature(callback).parameters) == {"intermediate_result"}:
@@ -2475,11 +2499,11 @@ def minimize(
     :meth:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem.from_coils`),
     so ``minimize(problem)`` suffices.  All coordinates,
     bounds, constraints, callbacks and returned derivatives use the problem's
-    units; ``problem.scales`` conditions SciPy internally.  A problem exposing
-    ``accept_x``, such as
+    units; ``problem.scales`` conditions SciPy internally.  A
+    :class:`StatefulProblem`, such as
     :class:`~vmex.core.freeboundary_three_terms_problem.ThreeTermsFreeBoundaryProblem`,
-    promotes only accepted iterates and ``options["maxiter"]`` counts accepted
-    steps.  Besides SciPy's fields the result carries ``accepted_steps`` and
+    promotes only accepted iterates (SLSQP restarts from one whose values the
+    promotion changed) and ``options["maxiter"]`` counts accepted steps.  Besides SciPy's fields the result carries ``accepted_steps`` and
     ``stop_reason`` (``None``, ``"accepted_step_budget_reached"``,
     ``"callback_stopped"`` or ``"equilibrium_trial_rejected"``; the last
     three with ``success=False`` and ``status=99``).  The equilibrium and

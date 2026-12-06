@@ -1136,6 +1136,28 @@ def test_shared_minimize_restarts_slsqp_after_a_rejected_trial():
     np.testing.assert_array_equal(result.x, q.promoted[-1])
 
 
+def test_shared_minimize_restarts_slsqp_when_accept_x_asks(monkeypatch):
+    """``accept_x`` returning True (the problem changed what it reports at the promoted point) restarts SLSQP there,
+    with the remaining step budget; a problem without an accepted point is not a ``StatefulProblem``."""
+    from vmex.core import optimize as core_opt
+
+    class Changing(_Stateful):
+        def accept_x(self, x):
+            super().accept_x(x)
+            return len(self.promoted) == 2
+
+    starts, run = [], core_opt._slsqp_run
+    monkeypatch.setattr(core_opt, "_slsqp_run", lambda problem, **kw: starts.append(kw["x0"]) or run(problem, **kw))
+    p = Changing([3., 4.], power=4)
+    assert isinstance(p, core_opt.StatefulProblem)
+    assert not isinstance(FunctionProblem.from_functions([1.], scales=[1.], value_and_grad=lambda x: (0., 0. * x)),
+                          core_opt.StatefulProblem)
+    result = core_opt.minimize(p, options=dict(maxiter=5))
+    assert result.stop_reason == "accepted_step_budget_reached" and result.accepted_steps == 5
+    assert len(p.promoted) == 5 and len(starts) == 2
+    np.testing.assert_array_equal(starts[1], p.promoted[1])
+
+
 def test_status_branch_is_python_when_concrete_and_cond_when_traced(monkeypatch):
     """A concrete status picks its branch in Python; a traced one keeps lax.cond."""
     import jax

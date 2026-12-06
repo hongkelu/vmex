@@ -391,6 +391,48 @@ def test_a_restart_at_another_resolution_is_polished_and_relabelled():
     first.close()
 
 
+@needs_vc
+@pytest.mark.full
+def test_relabel_first_jacobian_from_the_accepted_fit_matches_a_full_linearization(monkeypatch):
+    """The re-label's first Jacobian (every Fourier coordinate at the accepted fit) assembled from the accepted
+    trial's gauge Jacobian and the gauge's complement directions equals a full linearization there, and so do the
+    state responses that seed the round's evaluations."""
+    import vmex.core.freeboundary_normal_subspace as ns_module
+
+    config = vj.ThreeTermsConfig(labelling="normal_subspace", label_normal_share=0.5, **SMALL)  # some dropped
+    method = ThreeTermsMethod(trust_region=False, gauge_reset_residual=None, gauge_reset_label_ratio=None,
+                              relabel_every=1)
+    problem = _problem(config=config, method=method, boundary_ftol=1e-8)
+    model, x0 = problem.model, problem.x0
+    assert model.n_boundary < model._normal_subspace["nb_full"]
+    problem.value_and_grad(x0)
+    x = x0 + 2e-3
+    problem.fun(x)
+    seen, seed = {}, ns_module._seed_relabel_jacobian
+
+    def checked(model, old_sol, linearization, T, start, params, field):
+        n = seed(model, old_sol, linearization, T, start, params, field)
+        seen["n"] = n
+        if n is not None:
+            memo = model._last_linearize
+            J, dz, _, aux = memo[2]
+            model._last_linearize = model._linearization = None
+            J_direct, dz_direct, _, _ = model.linearize(np.asarray(start, dtype=float), aux, field)
+            seen["J"] = float(np.linalg.norm(J - J_direct) / np.linalg.norm(J_direct))
+            seen["dz"] = max(float(np.linalg.norm(np.asarray(a) - np.asarray(b)) / max(np.linalg.norm(np.asarray(b)),
+                                                                                        1e-300))
+                             for a, b in zip(jax.tree.leaves(dz), jax.tree.leaves(dz_direct)))
+            model._last_linearize, model._linearization = memo, memo[3]
+        return n
+
+    monkeypatch.setattr(ns_module, "_seed_relabel_jacobian", checked)
+    problem.accept_x(x)
+    assert seen.get("n") is not None and seen["n"] > 0, seen
+    assert seen["J"] < 1e-8 and seen["dz"] < 1e-8, seen
+    assert problem.stats["relabel_jacobian_reuses"] == 1 and problem.stats["relabels"] == 1
+    problem.close()
+
+
 def test_config_replace_keeps_the_hold_settings():
     """``label_normal_share`` and ``label_weight`` survive ``replace`` and reach the model options."""
     config = replace(vj.ThreeTermsConfig(), label_weight=1e-2, label_normal_share=0.05)

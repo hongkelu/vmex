@@ -148,6 +148,10 @@ class ThreeTermsMethod:
         values within 7.7e-6 and the objective -0.8 %; on the logs of full gauge-free fits (12 x 12 to 20 x 20, cold and
         warm) the rule at 1e-3 over 3 rounds never stopped a fit still converging (B.n or the objective moving 0.1-2 % a
         round), and where it stopped, B.n moved at most 0.3 % and the objective 0.6 % in the rounds it saved.
+        ``relabel_reuse_jacobian``: the re-label's first Jacobian (every Fourier coordinate, at the accepted fit) is
+        the accepted trial's Jacobian in the gauge plus the gauge's complement directions alone (the gauge is affine,
+        so the two together are the full Jacobian; 12 x 12: 229 of 575 columns pushed;
+        :func:`~vmex.core.freeboundary_normal_subspace._seed_relabel_jacobian`).
         ``gauge_reset_*``: the earlier threshold-triggered full-mode refit (off by default).
     ``verbose``
         Report each trial's polish, gradient and step control through the problem's ``emit``
@@ -199,6 +203,7 @@ class ThreeTermsMethod:
     relabel_restart: float = 1e-5
     relabel_values_rtol: float | None = 1e-3
     relabel_values_rounds: int = 3
+    relabel_reuse_jacobian: bool = True
     box_bounds: str | None = None
     verbose: bool = False
 

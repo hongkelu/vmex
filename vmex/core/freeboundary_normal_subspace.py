@@ -421,6 +421,65 @@ class _InterfaceRows:
         return np.asarray(J)[:self._n], dz, batch, aux
 
 
+#: Columns of the re-label's first Jacobian along the gauge's complement solved and pushed at a time, the last chunk
+#: padded with zero directions: one program shape whatever the gauge's size (6 x 6: 85 to 93 kept of 143).
+RELABEL_COMPLEMENT_CHUNK = 64
+
+
+def _seed_relabel_jacobian(model, old_sol, linearization, T, start, params, field):
+    """Load ``model``'s linearization memo at the re-label's start from the accepted fit's own Jacobian.
+
+    The re-label's first round takes the Jacobian of every Fourier boundary coordinate at ``start``, the accepted fit's
+    boundary, where the accepted trial's polish has just taken its Jacobian in the gauge (``old_sol["J"]``).  The gauge
+    is affine (``b = b_ref + T d``), so ``J_full [T, T_perp] = [J_gauge, J_full T_perp]`` with ``T_perp`` the
+    ESS-orthogonal complement of ``T``: only the complement's columns need tangent solves and pushes (12 x 12: 229 of
+    575, at ~0.13 s a column the push).  The state responses ``dz`` combine the same way, so the round's evaluations are
+    seeded as after a full linearization, and the memo hit returns ``J_full`` to the first round unchanged.
+
+    ``model`` is in the re-label's full coordinates (``x0 = start``); ``linearization`` is the model's memo at the
+    accepted fit before the re-label dropped it.  Returns the number of complement columns computed, or ``None`` where
+    nothing was reused (no Jacobian or memo of the accepted fit, a large system, or the boundary not alone in the fit
+    coordinates)."""
+    from .freeboundary_three_terms import _external_field, _fingerprint
+
+    J_old = old_sol.get("J")
+    start = np.asarray(start, dtype=float)
+    nb, nd = T.shape
+    if (J_old is None or linearization is None or start.size != nb or np.asarray(J_old).shape[1] < nd
+            or np.asarray(J_old).shape[0] != np.size(old_sol.get("rows", ()))
+            or not np.array_equal(np.asarray(linearization[0]), np.asarray(old_sol["x"]))):
+        return None
+    _, state, mask, dz_old = linearization
+    if model._im._large_bands(model.cfg.resolution.ns, len(model._im._active_state_fields(model.cfg))
+                              * int(mask.R_cos.shape[1]), state.R_cos.dtype):
+        return None
+    scale = np.asarray(model.x_scale[:nb], dtype=float)
+    Q, _ = np.linalg.qr(T / scale[:, None], mode="complete")
+    T_perp = scale[:, None] * Q[:, nd:]
+    params_x = model.with_boundary(params, jnp.asarray(start))
+    directions = jax.tree.map(lambda a: a[:nb], model.boundary_directions(params_x, start))
+    bands = model.exact_bands(params_x, state, mask)
+    chunk, columns, responses = int(RELABEL_COMPLEMENT_CHUNK), [], []
+    for lo in range(0, T_perp.shape[1], chunk):
+        V = np.zeros((nb, chunk))
+        n = min(chunk, T_perp.shape[1] - lo)
+        V[:, :n] = T_perp[:, lo:lo + n]
+        batch = jax.tree.map(lambda a: jnp.tensordot(jnp.asarray(V.T), a, axes=1), directions)
+        dz = model._tangents(params_x, state, mask, batch, bands)
+        columns.append(np.asarray(model._fitting_push(state, mask, params_x, dz, batch, field)).T[:, :n])
+        responses.append(jax.tree.map(lambda a, n=n: a[:n], dz))
+    del bands
+    inv = np.linalg.inv(np.hstack([T, T_perp]))  # coordinates of each Fourier direction in the basis [T, T_perp]
+    J_full = np.hstack([np.asarray(J_old)[:, :nd]] + columns) @ inv
+    dz_all = jax.tree.map(lambda *a: jnp.concatenate(a), jax.tree.map(lambda a: a[:nd], dz_old), *responses)
+    dz_full = jax.tree.map(lambda a: jnp.tensordot(jnp.asarray(inv.T), a, axes=1), dz_all)
+    memo = (start.copy(), state, mask, dz_full)
+    key = _fingerprint(start, params_x, _external_field(field))
+    model._last_linearize = (key, None, (J_full, dz_full, directions, (state, mask, params_x)), memo)
+    model._linearization = memo
+    return T_perp.shape[1]
+
+
 def relabel(problem, x) -> bool:
     """Re-label at an accepted point: fit every Fourier boundary mode (no label rows) from the accepted fit to the
     gauge-free root of the design ``x``, and move the gauge's reference there (``d = 0``).
@@ -464,6 +523,7 @@ def relabel(problem, x) -> bool:
     # current held at its accepted values, and the accepted point is then polished in the gauge (boundary and current,
     # every row) as a trial is.
     boundary_only = bool(method.relabel_boundary_only) and rest.size > 0
+    linearization = model._linearization  # the accepted fit's (its polish's Jacobian), before it is dropped below
     fit = None
     try:
         model.n_boundary = nb_full
@@ -479,6 +539,18 @@ def relabel(problem, x) -> bool:
             model.x0, start = x_full.copy(), x_full.copy()
         n_int = int(model._n_interface)
         fitted = _InterfaceRows(model, n_int) if boundary_only else model
+        if method.relabel_reuse_jacobian:
+            try:
+                reused = _seed_relabel_jacobian(model, old_sol, linearization, np.asarray(ns["state"]["T"]), start,
+                                                params, field)
+            except (RuntimeError, ValueError, np.linalg.LinAlgError, jax.errors.JaxRuntimeError) as exc:
+                model._last_linearize = model._linearization = None
+                reused = None
+                problem._log(f"[normal_subspace] re-label: the accepted fit's Jacobian not reused ({str(exc)[:120]})")
+            if reused is not None:
+                problem._count("relabel_jacobian_reuses")
+                problem._log(f"[normal_subspace] re-label: first Jacobian from the accepted fit's {nd_old} columns and "
+                             f"{reused} complement columns")
         history, values_rtol = [], method.relabel_values_rtol
 
         def values_converged(z, rows_z, aux_z):

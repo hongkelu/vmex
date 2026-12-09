@@ -627,7 +627,14 @@ banded symmetric-tridiagonal solve (bisection for the top root, Hellmann--Feynma
   unstable, with ``λ = (γ a_N/v_A)²``;
 - :func:`~vmex.core.stability.ballooning_residual`, one limit row
   ``max(λ - threshold, 0)`` per line, the least-squares form of Gaur
-  *et al.* (2025) and DESC's ``BallooningStability``;
+  *et al.* (2025) and DESC's ``BallooningStability``.  Also exported as
+  :func:`~vmex.core.optimize.ballooning_residual`.  ``worst_weight=w > 0``
+  appends the row ``w max_lines max(λ - threshold, 0)``; the solver squares
+  every row, so the objective is ``Σ max(λ - λ0, 0)² + w² m²`` with ``m``
+  the largest ``max(λ - λ0, 0)`` over all surfaces and lines.  It is the
+  least-squares counterpart of the worst-line term of DESC (``w1``, default
+  10) and Gaur *et al.*, who take the maximum per surface and add the terms
+  before squaring;
 - :func:`~vmex.core.stability.ballooning_growth_rate`, the largest ``λ``
   over all lines (``reduction="softmax"`` gives the bound
   ``T log Σ exp(λ/T)``, within ``T log N`` above it).
@@ -648,13 +655,14 @@ objective exists for, since the interchange criteria see nothing to fix.
 
 Three choices are worth making deliberately:
 
-- **Scan** ``zeta0``.  ``λ`` peaks at a configuration-dependent ballooning
-  parameter (Gaur *et al.* 2023, footnote 2), and the single-point default
-  ``zeta0s=(0.0,)`` under-reports it on three-dimensional states.
-- **Resolve the line.**  The default 321 points over five turns is 64 per
-  poloidal turn; on the QA seed 64 per turn reads ``λ`` about 3 % low and
-  128 per turn (``npoints=641``) is within 0.4 %.  Raise it further for
-  configurations with many field periods or toroidal modes.
+- **Scan** ``zeta0``, as Gaur *et al.* (2025, Sec. 4) do.  On a
+  three-dimensional state ``λ`` depends on the ballooning parameter, so the
+  single-point default ``zeta0s=(0.0,)`` can under-report its maximum.
+- **Resolve the line.**  The default 1281 points over twenty turns is 64
+  per poloidal turn.  The domain matters more than the grid: five turns
+  read the largest ``λ`` of the DSHAPE deck of ``vmex --stability`` 30 %
+  low, twenty within 1.2e-3.  An optimization may use a shorter line for
+  speed, as the example does, but check the result at the default.
 - **Name surfaces by** ``s``.  ``surfaces=`` evaluates the same flux surface
   on every radial grid; ``s_indices=`` picks grid nodes, which move when
   ``ns`` changes.
@@ -760,7 +768,7 @@ Which objectives differentiate how
      - yes
      - yes
      - dual lane (wout parity / traceable)
-   * - :func:`~vmex.core.stability.ballooning_residual`
+   * - :func:`~vmex.core.optimize.ballooning_residual`
      - yes
      - yes
      - all-JAX eigenproblem, one limit row per field line

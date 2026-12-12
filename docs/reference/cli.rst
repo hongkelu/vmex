@@ -76,8 +76,7 @@ Options
        scaling factors, the loss fraction with its binomial error and the
        lost and failed counts, and write ``*_trace.json``, ``*_trace.npz``,
        a six-panel ``*_trace.png`` and the 3-D loss map ``*_trace_3d.png``. Works on a ``wout_*.nc`` input
-       or after solving an input file (requires ESSOS, ``pip install
-       essos``). See :doc:`/howto/use-essos-fields-and-coils`.
+       or after solving an input file. See :doc:`/howto/use-essos-fields-and-coils`.
    * - ``--coils``
      - Without a path, optimize filamentary coils for the boundary of a
        ``wout_*.nc`` input (or of an input file after solving it) with ESSOS:
@@ -88,17 +87,20 @@ Options
        With ``--scale`` the equilibrium is first scaled (to ARIES-CS size
        unless ``B R`` factors are given). Requires ESSOS. See
        :doc:`/howto/optimize-coils`.
+   * - ``--coils-initial-radius M``
+     - Set the starting radius in metres, strictly between 0 and ``R``. The automatic choice enlarges
+       circles of radius ``R / 2`` if they cross the sampled plasma sections.
    * - ``--coils-count N`` / ``--coils-order K`` / ``--coils-max-evaluations N``
      - With ``--coils``: coils per half field period (default 4), Fourier
        order of each coil coordinate (default 5) and L-BFGS-B evaluations of the
        objective and its gradient (default 500, about 450 iterations).
    * - ``--coils-max-length L`` / ``--coils-max-curvature K``
-     - With ``--coils``: coil length [m] and curvature [1/m] above which the
-       objective is penalized (defaults ``3 pi R / 2`` and ``5 / R``, with ``R`` the
+     - With ``--coils``: soft upper targets for length [m] and curvature [1/m]
+       (defaults ``3 pi R / 2`` and ``5 / R``, with ``R`` the
        major radius of the boundary).
    * - ``--coils-min-distance D`` / ``--coils-min-surface-distance D``
-     - With ``--coils``: coil-coil and coil-boundary distances [m] below which
-       the objective is penalized (defaults ``R / 10`` and ``0.3 R``).
+     - With ``--coils``: soft lower targets for coil-coil and coil-boundary distances [m]
+       (defaults ``R / 10`` and ``0.3 R``).
    * - ``--neoclassical``
      - Neoclassical transport with DKX on a ``wout_*.nc`` input or after
        solving an input file: monoenergetic ``D11/D31/D33``, ambipolar

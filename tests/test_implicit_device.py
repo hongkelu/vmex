@@ -253,3 +253,120 @@ def test_device_pin_under_jit_keeps_home_constants_concrete():
         return value * np.asarray(grid)
 
     np.testing.assert_array_equal(jax.jit(pinned)(np.ones(5)), np.linspace(0.0, 1.0, 5))
+
+
+
+@pytest.mark.parametrize("backend, recommended, full, expected", [
+    ("gpu", "gpu", False, ["gpu1", AUTO]),        # seeded on the config's GPU, cold rung on auto
+    ("gpu", "gpu", True, ["gpu1", AUTO, AUTO]),   # a full GPU reruns the seeded rung on auto
+    ("gpu", "cpu", False, [AUTO, AUTO]),           # small grids keep auto's CPU choice
+    ("cpu", "gpu", False, [AUTO, AUTO]),           # CPU-only machine: unchanged
+])
+def test_seeded_trial_solve_device(monkeypatch, backend, recommended, full, expected):
+    """Inside the CPU-pinned callback a seeded trial solve takes the GPU auto would pick outside it."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    gpus = [SimpleNamespace(platform="gpu", name=f"gpu{i}") for i in range(2)]
+    devices = []
+
+    @dataclasses.dataclass(frozen=True)
+    class Result:
+        converged: bool
+        fsqr: float = 1e-13
+        fsqz: float = 0.0
+        fsql: float = 0.0
+        iterations: int = 10
+        state: None = None
+        fsq_history: np.ndarray = dataclasses.field(default_factory=lambda: np.full((10, 6), 1e-6))
+
+    def fake_solve(_inp, _resolution, *, initial_state, device, **_kwargs):
+        devices.append(getattr(device, "name", device))
+        if full and device != AUTO:
+            raise RuntimeError("RESOURCE_EXHAUSTED: out of memory")
+        return Result(converged=initial_state is None)
+
+    monkeypatch.setattr(im, "solve", fake_solve)
+    monkeypatch.setattr(im, "input_with_params", lambda inp, params: inp)
+    monkeypatch.setattr(im.jax, "default_backend", lambda: backend)
+    monkeypatch.setattr(im.jax, "local_devices", lambda backend=None: gpus)
+    monkeypatch.setattr(im, "recommended_device", lambda resolution: recommended)
+    monkeypatch.setattr(im, "_placement_device", lambda device, resolution: None)
+    monkeypatch.setattr(im, "_GPU_FULL_SEEN", [])
+
+    class Config(SimpleNamespace):  # weak-referenceable, like ImplicitConfig
+        __hash__ = object.__hash__
+
+    cfg = Config(inp=None, hot_restart=True, multigrid=False, resolution=None, device=gpus[1],
+                 ftol=1e-12, max_iterations=10, mode=None, lconm1=True)
+    im._HOT_CACHE[cfg] = "warm"
+    im._host_solve(cfg, {"leaf": np.zeros(1)})
+    assert devices == expected
+    assert im._TRIAL_GPU.get(cfg) is (gpus[1] if expected[0] == "gpu1" and not full else None)
+
+
+@pytest.mark.parametrize("requested, pinned", [("cpu", True), (AUTO, False)])
+def test_run_records_an_explicit_cpu_for_the_forward_solve(monkeypatch, requested, pinned):
+    seen = []
+    canonical = im._canonical_config
+
+    def recording(cfg):
+        seen.append(cfg.forward_device)
+        return canonical(cfg)
+
+    def params_from_input(inp, *, device=None):
+        raise _Stop
+
+    monkeypatch.setattr(im, "_canonical_config", recording)
+    monkeypatch.setattr(im, "params_from_input", params_from_input)
+    with pytest.raises(_Stop):
+        im.run(VmecInput(), device=requested)
+    assert (seen[-1] == jax.devices("cpu")[0]) if pinned else seen[-1] is None
+
+
+def test_requested_cpu_names_only_an_explicit_cpu():
+    """``device="cpu"`` (or a CPU ``jax.Device``) pins the forward solve; auto, None and GPUs do not."""
+    from types import SimpleNamespace
+
+    cpu = jax.devices("cpu")[0]
+    assert im._requested_cpu("cpu") == cpu and im._requested_cpu(" CPU ") == cpu
+    assert im._requested_cpu(cpu) is cpu
+    for request in (AUTO, None, "gpu", SimpleNamespace(platform="gpu")):
+        assert im._requested_cpu(request) is None
+
+
+def test_explicit_cpu_keeps_seeded_trial_solves_on_the_cpu(monkeypatch):
+    """On a GPU box an explicit ``device="cpu"`` sends every rung to the CPU, seeded ones included."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    cpu = jax.devices("cpu")[0]
+    devices = []
+
+    @dataclasses.dataclass(frozen=True)
+    class Result:
+        converged: bool
+        fsqr: float = 1e-13
+        fsqz: float = 0.0
+        fsql: float = 0.0
+        iterations: int = 10
+        state: None = None
+        fsq_history: np.ndarray = dataclasses.field(default_factory=lambda: np.full((10, 6), 1e-6))
+
+    def fake_solve(_inp, _resolution, *, initial_state, device, **_kwargs):
+        devices.append(device)
+        return Result(converged=initial_state is None)
+
+    monkeypatch.setattr(im, "solve", fake_solve)
+    monkeypatch.setattr(im, "input_with_params", lambda inp, params: inp)
+    monkeypatch.setattr(im.jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(im, "recommended_device", lambda resolution: "gpu")
+
+    class Config(SimpleNamespace):  # weak-referenceable, like ImplicitConfig
+        __hash__ = object.__hash__
+
+    cfg = Config(inp=None, hot_restart=True, multigrid=False, resolution=None, device=cpu,
+                 forward_device=cpu, ftol=1e-12, max_iterations=10, mode=None, lconm1=True)
+    im._HOT_CACHE[cfg] = "warm"
+    im._host_solve(cfg, {"leaf": np.zeros(1)})
+    assert devices == [cpu, cpu]

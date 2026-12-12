@@ -324,3 +324,32 @@ def test_nonfinite_slot_outside_the_residual_sums_is_not_returned_as_converged(m
     monkeypatch.setattr(solver, "_solve_stage", poisoned)
     with pytest.raises(VmecNumericalError, match="NON-FINITE FINAL STATE.*R_cos"):
         solve(VmecInput.from_file(DATA / "input.solovev"))
+
+
+def test_nonfinite_force_kernel_plane_ends_in_the_numerical_failure(monkeypatch) -> None:
+    """An Inf in one odd-parity force kernel reaches every mode of the projection; solve must still raise."""
+    from vmex.core import aot, forces, solver
+
+    project = forces.tomnsps
+
+    def poisoned(**kernels):
+        kernels["force_R_odd"] = kernels["force_R_odd"].at[1, 0, 0].set(np.inf)
+        return project(**kernels)
+
+    monkeypatch.setattr(forces, "tomnsps", poisoned)
+    monkeypatch.setattr(solver, "_LANE_EXECUTABLES", {})
+    monkeypatch.setattr(aot, "_directory", lambda: None)  # a cached lane would skip the patch
+
+    # The outer scan and its nested force pass can both retain a trace.
+    # Drop the warm trace first and the poisoned trace on every exit.
+    def clear_traces():
+        solver._block_lane.clear_cache()
+        solver._eval_pass.clear_cache()
+
+    clear_traces()
+    try:
+        deck = dataclasses.replace(VmecInput.from_file(DATA / "input.nfp2_QI"), niter_array=[27])
+        with pytest.raises(VmecNumericalError, match="NON-FINITE"):
+            solve(deck, max_iterations=27, use_fft=False)
+    finally:
+        clear_traces()

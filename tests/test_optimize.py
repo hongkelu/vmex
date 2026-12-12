@@ -482,7 +482,7 @@ def test_band_target_matches_a_hand_written_one_sided_term(jac):
 def test_scalar_targets_vs_golden(solovev_eq):
     """Scalars vs golden VMEC2000 wout values: the golden run is an
     independently converged state (ftol 1e-14), so tolerances carry solver
-    drift; the iota of this ncurr=0 deck is prescribed (AI = 1), hence exact."""
+    drift; the iota of this ncurr=0 deck is prescribed (constant 1), hence exact."""
     eq = solovev_eq
     gold = _golden_wout("solovev")
     np.testing.assert_allclose(float(opt.aspect_ratio(eq.state, eq.runtime)),
@@ -1169,6 +1169,24 @@ def test_least_squares_implicit_jac_solver_block(monkeypatch):
     monkeypatch.undo()
     jac_jit, jac_args = jac_calls[0]
     assert "callback" not in jac_jit.lower(*jac_args).as_text()
+
+    # A zero-step warm prediction must reproduce the Jacobian's refined
+    # equilibrium, including the correction to the solver's iterate.
+    from vmex.core import implicit as implicit_module
+
+    predicted = []
+    host_solve_status = implicit_module._host_solve_and_mask_status
+
+    def record_prediction(cfg, params):
+        predicted.append(implicit_module._PERTURB_SEED[cfg])
+        return host_solve_status(cfg, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(implicit_module, "_host_solve_and_mask_status", record_prediction)
+        np.testing.assert_array_equal(problem.residual(problem.x0), residual)
+    seed, = predicted
+    for predicted_field, refined_field in zip(jax.tree.leaves(seed), jax.tree.leaves(jac_args[1]), strict=True):
+        np.testing.assert_allclose(predicted_field, refined_field, rtol=0.0, atol=2e-15)
     compiled = problem.compile_residual_and_jacobian(progress=False)
     got_jac = weighted_jac[0] / 2.0
     reverse = opt.least_squares(obj, inp, max_mode=1, jac="implicit",
@@ -1268,8 +1286,6 @@ def test_least_squares_implicit_jac_solver_block(monkeypatch):
         problem.metadata["weight_description"]
         == "weight multiplies squared cost"
     )
-
-    from vmex.core import implicit as implicit_module
 
     config = problem.metadata["config"]
     # Cold trial/retry kernels must compile on the optimizer's host thread,
@@ -2016,6 +2032,41 @@ def test_budget_exhausted_warm_seed_falls_through_to_cold(monkeypatch):
     assert not im._host_solve(cfg, {"leaf": np.ones(1)}).converged
     assert calls == ["perturb", "warm"]
     assert im._SOLVE_STATS[cfg]["abandoned_rungs"] == 1
+
+
+def test_warm_seed_skips_the_coarse_multigrid_rungs(monkeypatch):
+    """A warm seed at ns = 51 starts the trial at the ns = 51 rung, not at ns = 9."""
+    from types import SimpleNamespace
+
+    from vmex.core import implicit as im
+
+    ladders = []
+
+    def fake_multigrid(_inp, *, ns_array, ftol_array, initial_state, niter_array=None,
+                       **_kwargs):
+        niter = None if niter_array is None else list(niter_array)
+        ladders.append((list(ns_array), list(ftol_array), niter))
+        return SimpleNamespace(converged=True, fsqr=1e-13, fsqz=0.0, fsql=0.0,
+                               iterations=10, state=initial_state)
+
+    monkeypatch.setattr(im, "solve_multigrid", fake_multigrid)
+    inp = SimpleNamespace(ns_array=[9, 25, 51], ftol_array=[1e-8, 1e-10, 1e-11],
+                          niter_array=[500, 1000, 4000])
+    monkeypatch.setattr(im, "input_with_params", lambda _inp, params: inp)
+
+    class Config(SimpleNamespace):  # weak-referenceable, like ImplicitConfig
+        __hash__ = object.__hash__
+
+    cfg = Config(inp=inp, hot_restart=True, multigrid=True, ftol=1e-13, mode=None,
+                 lconm1=True)
+    im._host_solve(cfg, {"leaf": np.zeros(1)})
+    assert ladders[-1][:2] == ([9, 25, 51], [1e-8, 1e-10, 1e-13])
+    im._HOT_CACHE[cfg] = SimpleNamespace(R_cos=np.zeros((51, 4)))
+    im._host_solve(cfg, {"leaf": np.ones(1)})
+    assert ladders[-1] == ([51], [1e-13], [4000])
+    im._HOT_CACHE[cfg] = SimpleNamespace(R_cos=np.zeros((25, 4)))
+    im._host_solve(cfg, {"leaf": np.full(1, 2.0)})
+    assert ladders[-1] == ([25, 51], [1e-10, 1e-13], [1000, 4000])
 
 
 def test_rung_probe_abandons_a_rung_that_retraces_an_exhausted_one():

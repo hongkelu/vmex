@@ -371,8 +371,9 @@ def test_multigrid_auto_moves_state_across_policy_threshold(monkeypatch):
         ftol_array=np.asarray([1e-9, 1e-12]),
         niter_array=np.asarray([1000, 1000]),
     )
-    monkeypatch.setattr(device_policy, "recommended_device",
-                        lambda res: "gpu" if device_policy.iteration_work(res) >= 500 else "cpu")
+    work = [device_policy.iteration_work(solver.resolution_from_input(inp, ns=ns))
+            for ns in inp.ns_array]
+    monkeypatch.setattr(device_policy, "GPU_SHORT_GRID_WORK", max(work))
     seen = []
     solve_stage = multigrid._solve_stage
 
@@ -604,8 +605,7 @@ def test_free_boundary_multigrid_auto_relocates_every_carry(monkeypatch):
     inp = VmecInput.from_file(DATA_DIR / "input.cth_like_free_bdy_lasym_small")
     resolutions = [solver.resolution_from_input(inp, ns=ns) for ns in (7, 15)]
     work = [device_policy.iteration_work(resolution) for resolution in resolutions]
-    monkeypatch.setattr(device_policy, "recommended_device",
-                        lambda res: "gpu" if device_policy.iteration_work(res) >= sum(work) // 2 else "cpu")
+    monkeypatch.setattr(device_policy, "GPU_SHORT_GRID_WORK", max(work))
     # kp equal to the deck's toroidal grid: the mgrid angular-compatibility
     # rule (kp divisible by NZETA) must hold for the ladder to reach the
     # (mocked) stages at all.
@@ -942,6 +942,64 @@ def test_implicit_grad_on_explicit_gpu_does_not_deadlock():
     for a, b in zip(jax.tree.leaves(on_gpu), jax.tree.leaves(on_cpu), strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-10)
 
+
+@_requires_gpu
+def test_seeded_trial_solve_compiles_on_the_gpu_under_jit(monkeypatch):
+    """A seeded trial builds its GPU lane in a callback a GPU computation waits on, without hanging.
+
+    The configuration is on the CPU, as auto puts it on a GPU box, so the cold
+    seed solve compiles no GPU lane; the gradients match the all-CPU solves.
+    """
+    inp = VmecInput.from_file(DATA_DIR / "input.solovev")
+    homes, solve = [], im.solve
+
+    def recorded(*args, initial_state=None, device=None, **kwargs):
+        homes.append((initial_state is not None, getattr(device, "platform", device)))
+        return solve(*args, initial_state=initial_state, device=device, **kwargs)
+
+    def gradients(kind):
+        monkeypatch.setattr(im, "recommended_device", lambda resolution: kind)
+        im._LAST_SOLVE.clear()
+        im._HOT_CACHE.clear()
+        cfg = im.make_config(inp, ftol=1e-10, hot_restart=True, device=jax.devices("cpu")[0])
+        objective = jax.jit(jax.grad(lambda p: jnp.sum(im.solve_implicit(p, cfg).R_cos[-1] ** 2)))
+        p0 = im.params_from_input(inp)
+        p1 = dataclasses.replace(p0, pres_scale=p0.pres_scale * 1.01)
+        assert next(iter(p0.rbc.devices())).platform == "gpu"
+        return [objective(p) for p in (p0, p1)]
+
+    monkeypatch.setattr(im, "solve", recorded)
+    faulthandler.dump_traceback_later(1800, exit=True)
+    try:
+        on_gpu = gradients("gpu")
+        assert (True, "gpu") in homes and (False, "auto") in homes
+        on_cpu = gradients("cpu")
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    for a, b in zip(jax.tree.leaves(on_gpu), jax.tree.leaves(on_cpu), strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-10)
+
+
+@_requires_gpu
+def test_explicit_cpu_device_keeps_seeded_trial_solves_on_the_cpu(monkeypatch):
+    """An explicit device="cpu" on a GPU box keeps the warm trial solve on the CPU too."""
+    inp = VmecInput.from_file(DATA_DIR / "input.solovev")
+    cpu, homes, solve = jax.devices("cpu")[0], [], im.solve
+
+    def recorded(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        homes.append(next(iter(result.state.R_cos.devices())).platform)
+        return result
+
+    monkeypatch.setattr(im, "solve", recorded)
+    monkeypatch.setattr(im, "recommended_device", lambda resolution: "gpu")
+    cfg = im.make_config(inp, ftol=1e-10, hot_restart=True, device=cpu)
+    cfg = im._canonical_config(dataclasses.replace(cfg, forward_device=cpu))
+    objective = jax.jit(jax.grad(lambda p: jnp.sum(im.solve_implicit(p, cfg).R_cos[-1] ** 2)))
+    p0 = im.params_from_input(inp, device=cpu)
+    for p in (p0, dataclasses.replace(p0, pres_scale=p0.pres_scale * 1.01)):
+        objective(p)
+    assert len(homes) >= 2 and set(homes) == {"cpu"}
 
 @_requires_gpu
 def test_implicit_optimizer_nondefault_gpu_parity():

@@ -164,7 +164,8 @@ from solvax import (
 
 from .._compat import _linearize_with_gpu_workaround
 from .device import (
-    AUTO, _put_numeric_leaves, commit_to_single_device, resolve_implicit_device,
+    _GPU_FULL, _GPU_FULL_SEEN, AUTO, _placement_device, _put_numeric_leaves,
+    commit_to_single_device, recommended_device, resolve_implicit_device,
 )
 from .errors import AdjointSolveError, VmecError
 from .fields import magnetic_fields, metric_elements
@@ -174,6 +175,7 @@ from .geometry import (
 )
 from .input import VmecInput
 from .multigrid import solve_multigrid
+from .restart import skip_ladder_rungs
 from .residuals import (
     hold_m1_family, m1_physical_to_constrained, m1_residue_rotation,
     scalxc_scale_force, zero_m1_z_force,
@@ -368,6 +370,10 @@ class ImplicitConfig:
     #: gradient evaluated outside such a context creates its constants on
     #: JAX's default device and mixes devices with the committed state.
     device: Any = None
+    #: The CPU when the caller asked for ``device="cpu"``: the forward solve
+    #: then stays there too.  ``None`` leaves it to the solver's per-stage
+    #: ``"auto"`` policy.
+    forward_device: Any = None
 
     def _structure(self) -> tuple:
         """Content token without the adjoint tolerances (cached)."""
@@ -508,6 +514,13 @@ def _structural_token(cfg: ImplicitConfig) -> Any:
     return (fields, _internal_blocks_from_input(inp)[1], rotation, tuple(
         (f.name, _content_token(getattr(cfg, f.name)))
         for f in dataclasses.fields(cfg) if f.name not in ("inp", *_TOLERANCES)))
+
+
+def _requested_cpu(device: Any):
+    """The CPU device when ``device`` names the CPU explicitly, else ``None``."""
+    if isinstance(device, str):
+        return jax.local_devices(backend="cpu")[0] if device.strip().lower() == "cpu" else None
+    return device if getattr(device, "platform", None) == "cpu" else None
 
 
 def _canonical_config(cfg: ImplicitConfig) -> ImplicitConfig:
@@ -1387,6 +1400,9 @@ _SEEDED_SOLVE: weakref.WeakKeyDictionary[ImplicitConfig, bytes] = \
 # (pops) it.  A missing/failed seed falls back silently to the plain
 # ``_HOT_CACHE`` hot restart — only the initial guess changes, never the
 # fixed point.
+# cfg -> the GPU its last seeded trial solve ran on (its state returns to the CPU).
+_TRIAL_GPU: weakref.WeakKeyDictionary[ImplicitConfig, Any] = weakref.WeakKeyDictionary()
+
 _PERTURB_SEED: weakref.WeakKeyDictionary[ImplicitConfig, SpectralState] = \
     weakref.WeakKeyDictionary()
 
@@ -1523,25 +1539,69 @@ def _host_solve(cfg: ImplicitConfig, params: ImplicitParams) -> SolveResult:
     inp2 = input_with_params(cfg.inp, params)
     hot = _HOT_CACHE.get(cfg) if cfg.hot_restart else None
     perturb = _PERTURB_SEED.pop(cfg, None) if cfg.hot_restart else None
-    solver_device = AUTO
+
+    def solver_device(init):
+        # The pure_callback running this solve pins JAX to the CPU, where
+        # device="auto" stands down, so a GPU box ran every trial solve on the
+        # CPU.  A seeded solve takes the GPU auto picks outside a callback:
+        # the seed's own GPU, else the last trial's, else the config's, else the first.
+        # An explicit device="cpu" keeps every rung on the CPU.
+        if getattr(cfg, "forward_device", None) is not None:
+            return cfg.forward_device
+        if (init is None or _GPU_FULL_SEEN or jax.default_backend() != "gpu"
+                or recommended_device(cfg.resolution) != "gpu"):
+            return AUTO
+        homes = [d for leaf in jax.tree.leaves(init) if isinstance(leaf, jax.Array)
+                 for d in leaf.devices()] + [_TRIAL_GPU.get(cfg), getattr(cfg, "device", None)]
+        return next((d for d in homes if getattr(d, "platform", "cpu") == "gpu"),
+                    jax.local_devices(backend="gpu")[0])
+
     if cfg.multigrid:
+        # VmecInput gives NS_ARRAY, FTOL_ARRAY and NITER_ARRAY one length.
         ns_arr = np.asarray(inp2.ns_array)
         ftol_arr = np.asarray(inp2.ftol_array, dtype=float).copy()
         ftol_arr[-1] = cfg.ftol
-        # NITER-exhausted final stages still return a usable (penalized)
-        # state — matching the optimize.least_squares trial-solve policy
-        # (VMEC2000 behaves the same way).
-        run = lambda init: solve_multigrid(  # noqa: E731
-            inp2, ns_array=ns_arr, ftol_array=ftol_arr, mode=cfg.mode,
-            lconm1=cfg.lconm1, raise_on_max_iterations=False,
-            initial_state=init, use_fft=False,
-                device=solver_device)
+        niter_arr = np.asarray(inp2.niter_array)
+
+        def run(init, device):
+            # A warm seed already has the radial resolution the coarse rungs
+            # exist to build, so start at the first rung it does not exceed,
+            # as a restart file does (skip_ladder_rungs).  Rerunning the
+            # ladder from a seed resampled down to the coarsest grid costs a
+            # full cold solve per trial.
+            first = 0 if init is None else skip_ladder_rungs(
+                ns_arr, int(init.R_cos.shape[0]))
+            # NITER-exhausted final stages still return a usable (penalized)
+            # state, matching the optimize.least_squares trial-solve policy
+            # (VMEC2000 behaves the same way).
+            return solve_multigrid(
+                inp2, ns_array=ns_arr[first:], ftol_array=ftol_arr[first:],
+                niter_array=niter_arr[first:], mode=cfg.mode,
+                lconm1=cfg.lconm1, raise_on_max_iterations=False,
+                initial_state=init, use_fft=False, device=device)
     else:
-        run = lambda init: solve(  # noqa: E731
+        run = lambda init, device: solve(  # noqa: E731
             inp2, cfg.resolution, ftol=cfg.ftol,
             max_iterations=cfg.max_iterations, mode=cfg.mode,
             lconm1=cfg.lconm1, initial_state=init, use_fft=False,
-                device=solver_device)
+            device=device)
+
+    def placed(init):
+        device = solver_device(init)
+        if getattr(device, "platform", "cpu") != "gpu":
+            return run(init, device)
+        try:
+            trial = run(init, device)
+        except Exception as error:  # a GPU filled by another process
+            if not any(word in str(error) for word in _GPU_FULL):
+                raise
+            _GPU_FULL_SEEN.append(True)
+            return run(init, AUTO)
+        _TRIAL_GPU[cfg] = device
+        # The refinement and adjoint expect the state where auto leaves it.
+        home = _placement_device(AUTO, cfg.resolution)
+        return dataclasses.replace(trial, state=_put_numeric_leaves(trial.state, home))
+
     # Seed ladder: perturbation prediction -> plain hot restart -> cold.
     # A bad warm seed must not fail the trial (only the initial guess is at
     # stake — every rung converges to the same fixed point), whether it
@@ -1558,7 +1618,7 @@ def _host_solve(cfg: ImplicitConfig, params: ImplicitParams) -> SolveResult:
             token = STOP_HOOK.set(
                 None if reference is None else _rung_probe(reference))
             try:
-                trial = run(init)
+                trial = placed(init)
             except VmecError:
                 if k == len(attempts) - 1 and result is None:
                     _LAST_REFINEMENT_CORRECTION.pop(cfg, None)
@@ -2012,9 +2072,19 @@ def _block_bands(cfg: ImplicitConfig, params: ImplicitParams,
         _pin_concrete(cfg, tree)
         for tree in (frozen if z is None else z, params, frozen, dof_mask)))
     key = _params_key(params)
-    # Host arithmetic: an eager jnp op here would add compiled programs.
-    zp = np.concatenate([np.ravel(np.asarray(a) * np.asarray(m)) for a, m in zip(
-        jax.tree.leaves(arguments[0]), jax.tree.leaves(arguments[3]))])
+    # The iterate as P sees it: a refinement passes P(z) and the Jacobian the
+    # raw state, which differ by the frozen m=1 antisymmetric part.  Host
+    # arithmetic: an eager jnp op here would add compiled programs.
+    parts = {name: np.asarray(getattr(arguments[0], name)) * np.asarray(getattr(dof_mask, name))
+             for name in _STATE_FIELDS}
+    if cfg.lconm1 and int(cfg.resolution.ntor) > 0:
+        pos, neg = _m1_pair_columns(cfg)
+        v = parts["Z_sin"]
+        v[:, pos] = v[:, neg] = 0.5 * (v[:, pos] + v[:, neg])
+        if cfg.resolution.lasym:
+            v = parts["Z_cos"]
+            v[:, pos], v[:, neg] = 0.5 * (v[:, pos] - v[:, neg]), 0.5 * (v[:, neg] - v[:, pos])
+    zp = np.concatenate([np.ravel(parts[name]) for name in _STATE_FIELDS])
     hit = _LAST_BANDS.get(cfg)
     if z is None and hit is not None and hit[0] == key and (
             np.linalg.norm(zp - hit[1]) <= _BANDS_REUSE_TOL * np.linalg.norm(zp)):
@@ -2685,9 +2755,10 @@ def _pin_concrete(cfg: ImplicitConfig, tree):
 
 #: Acceptance slack on the adjoint residual: a GCROT stall within
 #: ``slack * adjoint_tol * ||b||`` still yields a gradient-accurate lambda
-#: (``adjoint_tol`` defaults to 1e-11, two orders tighter than the ~1e-9
-#: gradient parity the tests pin), while anything beyond it is rejected —
-#: never returned as a plausible gradient.
+#: (``make_config`` defaults ``adjoint_tol`` to 1e-11, two orders tighter
+#: than the ~1e-9 gradient parity the tests pin; the optimization entry
+#: points default to 1e-6), while anything beyond it is rejected, never
+#: returned as a plausible gradient.
 _ADJOINT_RESIDUAL_SLACK = 10.0
 
 
@@ -4195,7 +4266,8 @@ def run(
         cfg_device = None
     # replace() mints a fresh instance; re-canonicalize so identity-keyed
     # caches (residual lane, _LAST_SOLVE, template runtime) keep hitting.
-    cfg = _canonical_config(dataclasses.replace(cfg, device=cfg_device))
+    cfg = _canonical_config(dataclasses.replace(
+        cfg, device=cfg_device, forward_device=_requested_cpu(device)))
     placement = jax.default_device(dev) if dev is not None else contextlib.nullcontext()
     with placement:
         if params is None:

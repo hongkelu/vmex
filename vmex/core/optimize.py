@@ -2519,7 +2519,8 @@ def _least_squares_implicit(
     # a fresh config identity here missed every identity-keyed implicit
     # cache (_template_runtime, the residual lane, _LAST_SOLVE) on repeated
     # problem construction with identical content.
-    cfg = imp._canonical_config(dataclasses.replace(cfg, device=jac_device))
+    cfg = imp._canonical_config(dataclasses.replace(
+        cfg, device=jac_device, forward_device=imp._requested_cpu(device)))
     imp.set_probe_workers(cfg, probe_workers)
     if initial_state is not None:
         imp._HOT_CACHE[cfg] = initial_state
@@ -3150,16 +3151,6 @@ def _least_squares_implicit(
         problem_jit_key, "predicted_state",
         lambda fn=predicted_state: jax.jit(fn))
 
-    def _stash_linearization(x: np.ndarray, dz_cols) -> None:
-        """Record ``(x_ref, converged state, dz columns)`` for trial seeding."""
-        hit = imp._LAST_SOLVE.get(cfg)
-        params_np = jax.tree.map(lambda a: np.asarray(a, dtype=np.float64),
-                                 params_of(_place(x), problem_data))
-        if hit is not None and hit[0] == imp._params_key(params_np):
-            holder["lin"] = (np.array(x, dtype=float), hit[1].state, dz_cols)
-        else:  # unexpected call pattern: better no seed than a wrong one
-            holder["lin"] = None
-
     def host_evaluate(x, evaluate):
         # A retry can encounter new grid shapes. Compiling their GPU kernels
         # inside a running GPU pure_callback can deadlock. The host optimizer
@@ -3292,7 +3283,7 @@ def _least_squares_implicit(
                 if used_reverse:
                     holder["derivative_fallbacks"] += 1
                 elif warm_start == "perturbation":
-                    _stash_linearization(np.asarray(x, dtype=float), dz_cols)
+                    holder["lin"] = (x.copy(), state, dz_cols)
         except Exception as exc:
             if isinstance(exc, AdjointSolveError) and jac_solver != "auto":
                 raise
@@ -3318,7 +3309,7 @@ def _least_squares_implicit(
                     if np.all(np.isfinite(candidate)):
                         holder["derivative_fallbacks"] += 1
                         if warm_start == "perturbation" and not used_reverse:
-                            _stash_linearization(np.asarray(x, dtype=float), dz_cols)
+                            holder["lin"] = (x.copy(), state, dz_cols)
                         holder["last_jac"] = candidate
                         holder["last_jac_key"] = x_key
                         return candidate

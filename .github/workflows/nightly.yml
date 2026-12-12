@@ -111,8 +111,8 @@ jobs:
         if: matrix.install == 'floors'
         run: |
           python -m pip install packaging
-          floors=$(python tools/dependency_floors.py coils turbulence freeb neoclassical optimizers)
-          python -m pip install ".[coils,turbulence,freeb,neoclassical,optimizers]" pytest pytest-cov \
+          floors=$(python tools/dependency_floors.py turbulence neoclassical optimizers)
+          python -m pip install ".[turbulence,neoclassical,optimizers]" pytest pytest-cov \
             $floors equinox==0.13.3 diffrax==0.7.2
       - name: Seed old dependencies, then install vmex[all] over them
         if: matrix.install == 'stale'
@@ -173,7 +173,7 @@ jobs:
         # to skip in every lane -- which is how #354's aliased effective ripple
         # shipped.  This is the one job that exercises the released extras.
         run: |
-          python -m pip install ".[alfven,coils,turbulence,freeb,neoclassical,optimizers,stability]" \
+          python -m pip install ".[alfven,turbulence,neoclassical,optimizers,stability]" \
             simsopt pytest pytest-xdist "agnimhd @ git+https://github.com/rahulgaur104/AGNI@8ce24d787b8737db3e17631670ec5d3144522d38"
       - name: Verify imports
         run: |
@@ -181,9 +181,13 @@ jobs:
           python -c "import simsopt"
       - name: Fetch reference assets
         run: python tools/fetch_assets.py --bundle reference-nc
+      # The parity lanes install the turbulence, neoclassical and stability
+      # extras with AGNI, ESSOS and virtual-casing-jax and run every other test
+      # of these modules on each push to main, so this step runs only the
+      # tests that need alfvex, jaxopt/optax or simsopt.
       - name: Run integration contracts
         run: |
-          FILES="$(python tools/test_manifest.py select optional)"
+          FILES="$(python tools/test_manifest.py select nightly-optional)"
           pytest -q -n 2 -m "not full and not weekly" $FILES --durations=10 \
             --vmex-report=test-report-optional.json
       # Global stability: the vacuum and continuum verdicts, AGNI's DSHAPE

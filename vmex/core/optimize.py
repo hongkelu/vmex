@@ -76,13 +76,14 @@ from solvax import (
     chunk_map,
 )
 
-from .device import AUTO
+from .device import AUTO, out_of_memory
 from .errors import (
     AdjointSolveError, VmecConvergenceError, VmecInputError,
     notice_once,
 )
 from .input import VmecInput
 from .multigrid import solve_multigrid
+from .postprocess import flux_nodes
 from .solver import (
     SolveResult,
     SolverRuntime,
@@ -898,9 +899,9 @@ def stability_terms(
     """
     phi2 = float(inp.phiedge) ** 2
     intervals = int(np.asarray(inp.ns_array)[-1]) - 1
-    # Divide once so an inclusive cutoff at i / intervals retains surface i.
-    included = np.arange(2, intervals) / intervals >= from_s
-    s = np.linspace(0.0, 1.0, intervals + 1)[2:-1]
+    s = flux_nodes(inp.aphi, intervals + 1)[0][2:-1]
+    # The margin keeps surface i for an inclusive cutoff at i / intervals.
+    included = s >= from_s - 1e-12
     weights = np.where(included, weight * (1.0 + (edge_factor - 1.0) * s**4), 0.0)
 
     def mercier(state: SpectralState, rt: SolverRuntime) -> Array:
@@ -994,14 +995,15 @@ def mirror_ratio(state: SpectralState, rt: SolverRuntime, *, s_index: int = -1) 
 def magnetic_well(state: SpectralState, rt: SolverRuntime) -> Array:
     """simsopt's ``Vmec.vacuum_well`` proxy ``(V'(0) - V'(1)) / V'(0)``.
 
-    ``V' = dV/ds`` endpoints are linear extrapolations of the half-mesh
-    differential volume ``vp`` (``bcovar.f``); positive values mean a
-    favorable well.
+    ``V' = dV/ds``, with ``s`` the normalized toroidal flux, is the half-mesh
+    ``vp / phips`` (``bcovar.f``) up to a constant. Its endpoints are linear
+    extrapolations in ``s``; positive values mean a favorable well.
     """
     _, _, _, _, energies = _field_chain(state, rt)
-    dvol = jnp.abs(jnp.asarray(energies.vp))[1:]
-    v0 = 1.5 * dvol[0] - 0.5 * dvol[1]
-    v1 = 1.5 * dvol[-1] - 0.5 * dvol[-2]
+    dvol = jnp.abs(jnp.asarray(energies.vp)[1:] / jnp.asarray(rt.setup.phips)[1:])
+    s = flux_nodes(rt.setup.aphi, dvol.size + 1)[1]
+    v0 = dvol[0] - s[0] * (dvol[1] - dvol[0]) / (s[1] - s[0])
+    v1 = dvol[-1] + (1.0 - s[-1]) * (dvol[-1] - dvol[-2]) / (s[-1] - s[-2])
     v0_safe = jnp.where(v0 != 0.0, v0, jnp.ones_like(v0))
     return jnp.where(v0 != 0.0, (v0 - v1) / v0_safe, 0.0)
 
@@ -1009,12 +1011,13 @@ def magnetic_well(state: SpectralState, rt: SolverRuntime) -> Array:
 def weighted_magnetic_well(state: SpectralState, rt: SolverRuntime, *, inner, outer) -> Array:
     """``sum((w1 - w2) V') / sum((w1 + w2) V')`` on the half mesh, with ``w1 = inner(s)``.
 
+    ``s`` is the normalized toroidal flux and ``V'`` the volume of each cell.
     Positive means a favorable well between the regions the weights select,
     without the endpoint extrapolation of :func:`magnetic_well`.
     """
     _, _, _, _, energies = _field_chain(state, rt)
     vp = jnp.abs(jnp.asarray(energies.vp))[1:]
-    s = (jnp.arange(vp.size) + 0.5) / vp.size
+    s = jnp.asarray(flux_nodes(rt.setup.aphi, vp.size + 1)[1])
     w1, w2 = inner(s), outer(s)
     return jnp.sum((w1 - w2) * vp) / jnp.sum((w1 + w2) * vp)
 
@@ -1599,7 +1602,9 @@ def _make_finite_difference_problem(
     def residual(x: np.ndarray) -> np.ndarray:
         try:
             rows = raw_residual(x)
-        except Exception:
+        except Exception as error:
+            if out_of_memory(error):
+                raise
             with lock:
                 holder["failed_trials"] += 1
             return np.full(
@@ -1611,7 +1616,9 @@ def _make_finite_difference_problem(
     def scalar(x: np.ndarray) -> float:
         try:
             value = raw_scalar(x)
-        except Exception:
+        except Exception as error:
+            if out_of_memory(error):
+                raise
             with lock:
                 holder["failed_trials"] += 1
             return 0.5 * failure_magnitude(x) ** 2
@@ -2168,9 +2175,10 @@ def least_squares(
             eq = solve_equilibrium(trial, initial_state=seed, **solve_kwargs)
             parts = [w * _gap(_call_term(f, eq), t) for (f, t, w) in objective_terms]
             residual = np.concatenate(parts)
-        except Exception:  # zero-crash policy: penalize, don't die
-            if state_holder["nres"] is None:
-                raise  # the very first evaluation must succeed (sizes scipy's residual)
+        except Exception as error:  # zero-crash policy: penalize a failed solve, don't die
+            # the very first evaluation must succeed (sizes scipy's residual)
+            if state_holder["nres"] is None or out_of_memory(error):
+                raise
             state_holder["failed_trials"] += 1
             return np.full((state_holder["nres"],), 1.0e6)
         if not np.all(np.isfinite(residual)):
@@ -3213,8 +3221,8 @@ def _least_squares_implicit(
         try:
             residual = np.asarray(
                 jax.device_get(host_evaluate(x, host_rows_jit)), dtype=float)
-        except Exception as exc:  # zero-crash policy: penalize, don't die
-            if holder["nres"] is None:
+        except Exception as exc:  # zero-crash policy: penalize a failed solve, don't die
+            if holder["nres"] is None or out_of_memory(exc):
                 raise
             del exc
             holder["failed_trials"] += 1
@@ -3433,8 +3441,8 @@ def _least_squares_implicit(
             value, grad = value_grad_jit(_place(xh), problem_data)
             value = float(jax.device_get(value))
             grad = np.asarray(jax.device_get(grad), dtype=float)
-        except Exception:
-            if not holder.get("scalar_certified"):
+        except Exception as error:
+            if not holder.get("scalar_certified") or out_of_memory(error):
                 raise
             holder["failed_trials"] += 1
             return failure_value_and_gradient(xh)
@@ -3466,8 +3474,8 @@ def _least_squares_implicit(
             return failure_value_and_gradient(xh)[0]
         try:
             value = float(jax.device_get(host_evaluate(xh, host_scalar_jit)))
-        except Exception:
-            if not holder.get("scalar_certified"):
+        except Exception as error:
+            if not holder.get("scalar_certified") or out_of_memory(error):
                 raise
             return failure_value_and_gradient(xh)[0]
         if not (np.isfinite(value) and certified_trial(xh)):
